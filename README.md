@@ -56,7 +56,16 @@ Image output, one entry per player, left to right:
 
 Photos are 2400-4000 px wide with the TV filling 50-95% of the width. "Mild" means yaw up to 15°, pitch 10° and roll 5°; "hard" means 35°, 25° and 12°.
 
-RESULTS_TABLE
+| 60 photos each, 120 HUDs | mild angles | hard angles |
+|---|---|---|
+| HUDs found | 120/120 | 120/120 |
+| corner error, median / 95th pct / max (cells) | 0.10 / 0.24 / 0.32 | 0.12 / 0.24 / 0.29 |
+| cells correct | 99.7% | 99.6% |
+| score, lines, level all right, mag ≥ 1.6 | 57/62 (92%) | 53/66 (80%) |
+| same, mag 1.2-1.6 | 14/34 | 17/32 |
+| same, mag 0.9-1.2 | 8/22 | 6/20 |
+| lines right / level right (all mags) | 97 / 100 of 120 | 97 / 103 of 120 |
+| time per photo | 0.4 s | 0.4 s |
 
 Digit reading depends on resolution. *Mag* is photo pixels per pixel of the 720p frame (a font pixel is 1.25 frame pixels). A 12 MP phone photo with the TV filling 60% of the frame is about mag 1.9. Below mag 1.6 the simulated photos blur a 720p source that was already soft, so those rows are pessimistic for a real 1080p or 4K TV.
 
