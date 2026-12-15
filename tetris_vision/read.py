@@ -128,7 +128,9 @@ def _threshold(vals: np.ndarray) -> float:
     s = np.sort(vals)
     gaps = np.diff(s)
     mids = (s[1:] + s[:-1]) / 2
-    near = np.abs(mids - t) < 60
+    # A gap counts if any of it is near Otsu's pick: a wide clean gap can
+    # have its midpoint well away from a low Otsu value.
+    near = (s[:-1] < t + 60) & (s[1:] > t - 60)
     if near.any():
         i = int(np.argmax(np.where(near, gaps, -1)))
         return float(mids[i])
