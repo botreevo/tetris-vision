@@ -24,3 +24,4 @@ footer { color: var(--dim); font-size: 0.9em; }
 footer a { color: var(--dim); margin-left: auto; }
 #rec.on { color: var(--rec); }
 video { display: none; }
+#debug { font: 12px/1.35 ui-monospace, monospace; color: var(--dim); background: var(--panel); border-radius: 6px; padding: 0.5em 0.8em; margin: 0.5em 0; white-space: pre; overflow-x: auto; }

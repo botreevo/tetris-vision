@@ -1,5 +1,6 @@
 // Drive the web app in headless Chromium with a fake camera.
 //   node web/test/browser.cjs URL CAMERA.mjpeg OUTDIR [seconds]
+// (URL ending in ?debug also prints the page's timing readout)
 // Starts the camera, records, stops, downloads the recording into OUTDIR and
 // takes screenshots. Exits non-zero if nothing was recorded.
 const { chromium } = require("playwright");
@@ -29,6 +30,8 @@ const path = require("path");
   await dl.saveAs(file);
   const rec = JSON.parse(fs.readFileSync(file));
   console.log(await page.textContent("#fps"));
+  const dbg = await page.$("#debug"); // with ?debug in URL
+  if (dbg) console.log(await dbg.textContent());
   console.log(`recorded ${rec.entries.length} states over ${rec.frames} frames; events:`, JSON.stringify(rec.events));
   const last = rec.entries[rec.entries.length - 1];
   console.log("last state:", JSON.stringify(last && last.players.map((p) => ({ score: p.score, lines: p.lines, level: p.level, next: p.next, piece: p.piece && p.piece.type }))));

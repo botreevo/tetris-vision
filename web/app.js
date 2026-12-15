@@ -17,6 +17,8 @@ const worker = new Worker("worker.js");
 let ready = false, inFlight = 0, source = null, stream = null, nextId = 1, firstId = 1, still = null;
 let lastRetry = 0, frames = 0, fpsT = performance.now(), fpsN = 0, fpsMs = 0;
 let tracks = [], recording = null, lastRecording = null, wakeLock = null;
+let want = null; // the crop the worker asked for, in frame pixels
+const DEBUG = new URLSearchParams(location.search).has("debug");
 const grab = document.createElement("canvas");
 const gctx = grab.getContext("2d", { willReadFrequently: true });
 
@@ -99,6 +101,7 @@ worker.onmessage = (e) => {
   if (m.id < firstId) { if (pic && pic.close) pic.close(); return; } // from before the last reset
   if (pic) { if (shown && shown.close) shown.close(); shown = pic; }
   if (m.error) { $("status").textContent = "Error: " + m.error; return; }
+  if (DEBUG) debugAdd(m);
   onResult(m.result, m.ms, m.t);
 };
 worker.onerror = (e) => ($("status").textContent = "Worker failed: " + e.message);
@@ -115,16 +118,21 @@ async function sendFrame(t) {
   const retry = now - lastRetry > RETRY_EVERY;
   if (retry) lastRetry = now;
   inFlight++;
-  const msg = { id: nextId++, t, retry, width: w, height: h };
+  // Once the boards are found, only the part of the frame around them goes
+  // to the worker; the whole frame is kept here to draw.
+  const crop = want && want[0] + want[2] <= w && want[1] + want[3] <= h ? want : [0, 0, w, h];
+  const msg = { id: nextId++, t, retry, offset: [crop[0], crop[1]], size: [w, h], width: crop[2], height: crop[3], sent: performance.now() };
   try {
     if (BITMAPS) {
       const pic = await createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: "medium" });
-      msg.bitmap = await createImageBitmap(pic);
+      msg.bitmap = await createImageBitmap(pic, ...crop);
       pictures.set(msg.id, pic);
+      msg.capture = performance.now() - msg.sent;
       worker.postMessage(msg, [msg.bitmap]);
     } else {
-      msg.buffer = grabPixels(video, w, h);
+      msg.buffer = grabPixels(video, w, h, crop);
       pictures.set(msg.id, copyCanvas(grab));
+      msg.capture = performance.now() - msg.sent;
       worker.postMessage(msg, [msg.buffer]);
     }
   } catch (e) {
@@ -143,10 +151,10 @@ function copyCanvas(c) {
   return k;
 }
 
-function grabPixels(el, w, h) {
+function grabPixels(el, w, h, [x, y, cw, ch] = [0, 0, w, h]) {
   grab.width = w; grab.height = h;
   gctx.drawImage(el, 0, 0, w, h);
-  return gctx.getImageData(0, 0, w, h).data.buffer;
+  return gctx.getImageData(x, y, cw, ch).data.buffer;
 }
 
 // Only send each video frame once, where the browser says when there's a new one.
@@ -176,6 +184,7 @@ function onResult(r, ms, t) {
     fpsT = now; fpsN = 0; fpsMs = 0;
   }
   if (source !== "image" && source !== "camera" && source !== "video") return; // stopped meanwhile
+  want = r.want || null;
   draw(r);
   t = t || 0;
   while (tracks.length < r.players.length) tracks.push(new Track());
@@ -285,7 +294,7 @@ function stopSource() {
   $("record").disabled = true;
 }
 
-function resetTracking() { tracks = []; lastRetry = 0; firstId = nextId; worker.postMessage({ reset: true }); }
+function resetTracking() { tracks = []; lastRetry = 0; want = null; firstId = nextId; worker.postMessage({ reset: true }); }
 
 $("camera").onclick = () => (source === "camera" ? stopSource() : startCamera());
 
@@ -374,3 +383,34 @@ $("download").onclick = () => {
 };
 
 window.addEventListener("beforeunload", (e) => { if (recording && recording.entries.length) { e.preventDefault(); e.returnValue = ""; } });
+
+// ---------- ?debug: where the time goes, averaged over each second ----------
+let dbg = null;
+const DEBUG_ROWS = ["capture (page)", "round trip", "worker", ...["gray", "shift", "track", "digits", "retry", "next", "board"].map((k) => "  " + k), "pixels sent %", "quick reads"];
+function debugAdd(m) {
+  const r = m.result, now = performance.now();
+  if (!dbg) {
+    const el = document.createElement("pre");
+    el.id = "debug";
+    $("stage").appendChild(el);
+    dbg = { el, t0: now, n: 0, sum: {}, modes: {} };
+  }
+  if (!dbg.n) for (const k of DEBUG_ROWS) dbg.sum[k] = 0; // row order
+  const add = (k, v) => (dbg.sum[k] = (dbg.sum[k] || 0) + (v || 0));
+  dbg.n++;
+  add("capture (page)", m.capture);
+  add("round trip", now - m.sent);
+  add("worker", m.ms);
+  for (const [k, v] of Object.entries(r.timing || {})) if (k !== "total") add("  " + k, v);
+  add("pixels sent %", (100 * (r.crop ? r.crop[2] * r.crop[3] : r.width * r.height)) / (r.width * r.height));
+  add("quick reads", r.quick);
+  if (r.mode) dbg.modes[r.mode] = (dbg.modes[r.mode] || 0) + 1;
+  if (now - dbg.t0 < 1000) return;
+  const rows = [
+    `${(dbg.n * 1000 / (now - dbg.t0)).toFixed(1)} frames/s   frame ${r.width}x${r.height} of video ${video.videoWidth}x${video.videoHeight}   in flight ${inFlight}`,
+    `modes ${Object.entries(dbg.modes).map(([k, v]) => `${k} ${v}`).join(", ")}`,
+    ...Object.entries(dbg.sum).map(([k, v]) => `${k.padEnd(16)} ${(v / dbg.n).toFixed(1)}${/%|reads/.test(k) ? "" : " ms"}`),
+  ];
+  dbg.el.textContent = rows.join("\n");
+  Object.assign(dbg, { t0: now, n: 0, sum: {}, modes: {} });
+}

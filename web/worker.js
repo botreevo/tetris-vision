@@ -1,7 +1,9 @@
 /* Runs the detector off the main thread. Messages in:
- *   {id, bitmap (ImageBitmap) | buffer (RGBA) + width + height, t, retry, still}
+ *   {id, bitmap (ImageBitmap) | buffer (RGBA) + width + height, t, retry, still,
+ *    offset, size}
  *       still: a photo, analysed from scratch; otherwise a frame of a stream,
- *       tracked from the previous one (see TetrisVision.session).
+ *       tracked from the previous one (see TetrisVision.session). A frame may
+ *       be a crop: offset is its top-left in the full frame of size `size`.
  *   {reset: true}  forget the stream (new camera or file)
  * Out: {type: "ready"} once OpenCV has loaded, then {id, result, ms, t} per frame.
  */
@@ -31,12 +33,13 @@ function handle(msg) {
   try {
     result = msg.still
       ? tv.analyze(img, { maxSide: DETECT_MAX })
-      : session.step(img, { t: msg.t, retry: msg.retry });
+      : session.step(img, { t: msg.t, retry: msg.retry, offset: msg.offset, size: msg.size });
   } catch (e) {
     error = String(e && e.message ? e.message : e);
   }
   img.delete();
-  postMessage({ id: msg.id, t: msg.t, result, error, ms: Math.round(performance.now() - t0) });
+  // sent and capture are the page's timings, echoed for its ?debug readout.
+  postMessage({ id: msg.id, t: msg.t, result, error, ms: Math.round(performance.now() - t0), sent: msg.sent, capture: msg.capture });
 }
 
 function start(mod) {

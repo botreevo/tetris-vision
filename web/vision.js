@@ -484,25 +484,35 @@
 
   // The whole picture's shift since the last frame, from a 1/8-scale frame:
   // phones shake by tens of pixels a frame, more than the box windows allow.
-  function shrink(gray) {
-    const k = SHIFT_W / gray.cols, out = new cv.Mat();
-    cv.resize(gray, out, new cv.Size(SHIFT_W, Math.round(gray.rows * k)), 0, 0, cv.INTER_AREA);
+  // fullW: the whole frame's width when gray is a crop of it, so crops of
+  // different sizes shrink to the same scale.
+  function shrink(gray, fullW = gray.cols) {
+    const k = SHIFT_W / fullW, out = new cv.Mat();
+    cv.resize(gray, out, new cv.Size(Math.max(8, Math.round(gray.cols * k)), Math.max(8, Math.round(gray.rows * k))), 0, 0, cv.INTER_AREA);
     return [out, k];
   }
-  function frameShift(prev, cur, k) {
-    const ix = Math.round(prev.cols * SHIFT_INSET), iy = Math.round(prev.rows * SHIFT_INSET);
-    const tmpl = prev.roi(new cv.Rect(ix, iy, prev.cols - 2 * ix, prev.rows - 2 * iy));
+  // Image motion between two shrunk frames, in full-frame pixels. Each is a
+  // crop (or all) of the frame with its top-left at prevOff / curOff. The
+  // template is the previous frame under the middle of the current crop.
+  function frameShift(prev, prevOff, cur, curOff, k) {
+    const px = (prevOff[0] - curOff[0]) * k, py = (prevOff[1] - curOff[1]) * k; // prev's origin in cur
+    let x0 = Math.round(cur.cols * SHIFT_INSET), y0 = Math.round(cur.rows * SHIFT_INSET);
+    let x1 = cur.cols - x0, y1 = cur.rows - y0;
+    // ... and inside prev
+    x0 = Math.max(x0, Math.ceil(px)); y0 = Math.max(y0, Math.ceil(py));
+    x1 = Math.min(x1, Math.floor(px + prev.cols)); y1 = Math.min(y1, Math.floor(py + prev.rows));
+    if (x1 - x0 < 16 || y1 - y0 < 16) return null;
+    const tx = Math.round(x0 - px), ty = Math.round(y0 - py);
+    const tw = Math.min(x1 - x0, prev.cols - tx), th = Math.min(y1 - y0, prev.rows - ty);
+    if (tx < 0 || ty < 0 || tw < 16 || th < 16) return null;
+    const tmpl = prev.roi(new cv.Rect(tx, ty, tw, th));
     const res = new cv.Mat();
     cv.matchTemplate(cur, tmpl, res, cv.TM_CCOEFF_NORMED);
-    const mm = cv.minMaxLoc(res);
-    // Sub-pixel peak from the neighbours, so the shift is good to ~2 px.
-    const R = res.data32F, W = res.cols, { x, y } = mm.maxLoc;
-    const sub = (a, b, c) => (a - c) / (2 * (a - 2 * b + c) || 1e9);
-    const fx = x > 0 && x < W - 1 ? sub(R[y * W + x - 1], R[y * W + x], R[y * W + x + 1]) : 0;
-    const fy = y > 0 && y < res.rows - 1 ? sub(R[(y - 1) * W + x], R[y * W + x], R[(y + 1) * W + x]) : 0;
+    const [x, y, score] = peak(res);
     tmpl.delete(); res.delete();
-    if (mm.maxVal < 0.4) return null;
-    return [(x + fx - ix) / k, (y + fy - iy) / k];
+    if (score < 0.4) return null;
+    // With no motion the template would be at (tx + px, ty + py).
+    return [(x - tx - px) / k, (y - ty - py) / k];
   }
 
   function trackHud(gray, hud, shift) {
@@ -531,11 +541,16 @@
       }
       if (best) { m[name] = [quads.length, best[1]]; quads.push(best[0]); }
     }
-    if (Object.keys(m).length < 2) return null;
+    return fitTracked(m, quads, hud, 2);
+  }
+
+  // A HUD from boxes found this frame (m: name -> [index into quads, err]).
+  function fitTracked(m, quads, hud, minBoxes) {
+    if (Object.keys(m).length < minBoxes) return null;
     let H = refit(m, quads);
     if (!H || !sane(H)) return null;
     let mm = match(H, quads, new Set());
-    if (Object.keys(mm).length < 2) return null;
+    if (Object.keys(mm).length < minBoxes) return null;
     const H2 = refit(mm, quads);
     if (H2 && sane(H2)) H = H2;
     const out = finishHud(H, mm, quads);
@@ -544,19 +559,116 @@
     return out;
   }
 
-  function trackHuds(gray, huds, shift) {
+  function trackHuds(gray, huds, shift, follow = trackHud) {
     const out = [];
-    for (const h of huds) {
-      const t = trackHud(gray, h, shift);
+    for (let i = 0; i < huds.length; i++) {
+      const t = follow(gray, huds[i], shift, i);
       if (!t) return null;
       out.push(t);
     }
+    return finishTracked(out);
+  }
+
+  function finishTracked(out) {
     sharePerspective(out);
     for (const h of out) {
       // Without a lower box the frame bottom came from refineBottom at the
       // last full detect; carry it over in canonical units.
       if (h.boardCanon && !Object.keys(h.boxes).some((n) => BOTTOM.includes(n))) h.board = apply(h.H, h.boardCanon);
     }
+    return out;
+  }
+
+  // Nudging: between re-finds, follow each box corner by matching a small
+  // patch around it cut at the last re-find. A homography through all the
+  // corners (motion since the re-find) then moves that re-find's precise
+  // boxes and fit, so zoom and tilt are followed, not just shake.
+  const NUDGE_PX = 24, NUDGE_FRAC = 0.4, NUDGE_SEARCH = 6, NUDGE_MIN = 0.7;
+  function cutPatches(gray, hud, off) {
+    const toFull = [[1, 0, off[0]], [0, 1, off[1]], [0, 0, 1]];
+    const out = { H: mul3(toFull, hud.H), board: hud.board && hud.board.map(([x, y]) => [x + off[0], y + off[1]]), list: [] };
+    for (const [name, q] of Object.entries(hud.boxes)) {
+      const half = Math.max(6, (NUDGE_FRAC * minSide(q)) / 2), s = Math.min(1, NUDGE_PX / (2 * half));
+      const corners = [];
+      for (const [cx, cy] of q) {
+        const x0 = Math.round(cx - half), y0 = Math.round(cy - half), n = Math.round(2 * half);
+        if (x0 < 0 || y0 < 0 || x0 + n > gray.cols || y0 + n > gray.rows) { corners.push(null); continue; }
+        const tmpl = new cv.Mat(), view = gray.roi(new cv.Rect(x0, y0, n, n));
+        cv.resize(view, tmpl, new cv.Size(Math.round(n * s), Math.round(n * s)), 0, 0, cv.INTER_AREA);
+        view.delete();
+        // Where the corner sits in the patch, and the patch in full-frame pixels.
+        corners.push({ tmpl, n, dx: cx - x0, dy: cy - y0 });
+      }
+      out.list.push({ name, s, half, corners, quad: q.map(([x, y]) => [x + off[0], y + off[1]]) });
+    }
+    return out;
+  }
+  function freePatches(all) { for (const ps of all || []) for (const p of ps.list) for (const c of p.corners) if (c) c.tmpl.delete(); }
+
+  // hud and gray in crop coordinates, off the crop's offset.
+  function nudgeHud(gray, hud, shift, patches, off) {
+    const src = [], dst = [], names = [];
+    for (const pt of patches.list) {
+      const cur = boxQuad(hud, pt.name)[0];
+      const found = [];
+      for (let k = 0; k < 4; k++) {
+        const c = pt.corners[k];
+        if (!c) break;
+        // The patch's top-left, predicted from last frame and the shift.
+        const ex = cur[k][0] + shift[0] - c.dx, ey = cur[k][1] + shift[1] - c.dy;
+        const r = NUDGE_SEARCH / pt.s;
+        const x0 = Math.max(0, Math.floor(ex - r)), y0 = Math.max(0, Math.floor(ey - r));
+        const x1 = Math.min(gray.cols, Math.ceil(ex + c.n + r)), y1 = Math.min(gray.rows, Math.ceil(ey + c.n + r));
+        const w = Math.round((x1 - x0) * pt.s), h = Math.round((y1 - y0) * pt.s);
+        if (w <= c.tmpl.cols + 2 || h <= c.tmpl.rows + 2) break;
+        const win = new cv.Mat(), view = gray.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0));
+        cv.resize(view, win, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+        view.delete();
+        const res = new cv.Mat();
+        cv.matchTemplate(win, c.tmpl, res, cv.TM_CCOEFF_NORMED);
+        const [px, py, score] = peak(res);
+        win.delete(); res.delete();
+        if (score < NUDGE_MIN) break;
+        found.push([x0 + (px * (x1 - x0)) / w + c.dx, y0 + (py * (y1 - y0)) / h + c.dy]);
+      }
+      if (found.length < 4 || !isConvex(found)) continue;
+      names.push(pt.name);
+      pt.quad.forEach(([x, y]) => src.push([x - off[0], y - off[1]]));
+      found.forEach((p) => dst.push(p));
+    }
+    if (names.length < 3) return null;
+    const M = homography(src, dst);
+    if (!M) return null;
+    const proj = apply(M, src);
+    const rms = Math.sqrt(proj.reduce((a, p, i) => a + dist(p, dst[i]) ** 2, 0) / proj.length);
+    if (rms > 0.06 * minSide(src.slice(0, 4))) return null;
+    const toLocal = [[1, 0, -off[0]], [0, 1, -off[1]], [0, 0, 1]];
+    const out = makeHud(mul3(M, mul3(toLocal, patches.H)), {}, rms);
+    if (!sane(out.H)) return null;
+    for (const pt of patches.list) if (names.includes(pt.name)) out.boxes[pt.name] = apply(M, pt.quad.map(([x, y]) => [x - off[0], y - off[1]]));
+    if (patches.board) out.board = apply(M, patches.board.map(([x, y]) => [x - off[0], y - off[1]]));
+    out.boardCanon = hud.boardCanon;
+    return out;
+  }
+
+  // Best match in a matchTemplate result, to a fraction of a pixel.
+  function peak(res) {
+    const mm = cv.minMaxLoc(res);
+    const R = res.data32F, W = res.cols, { x, y } = mm.maxLoc;
+    const sub = (a, b, c) => { const d = a - 2 * b + c; return d < 0 ? (a - c) / (2 * d) : 0; };
+    const fx = x > 0 && x < W - 1 ? sub(R[y * W + x - 1], R[y * W + x], R[y * W + x + 1]) : 0;
+    const fy = y > 0 && y < res.rows - 1 ? sub(R[(y - 1) * W + x], R[y * W + x], R[(y + 1) * W + x]) : 0;
+    return [x + fx, y + fy, mm.maxVal];
+  }
+
+  // A HUD moved by (dx, dy): crop <-> full-frame coordinates.
+  function shiftHud(h, dx, dy) {
+    const mv = (q) => q.map(([x, y]) => [x + dx, y + dy]);
+    const out = makeHud(mul3([[1, 0, dx], [0, 1, dy], [0, 0, 1]], h.H), {}, h.rms);
+    for (const [n, q] of Object.entries(h.boxes)) out.boxes[n] = mv(q);
+    out.board = h.board && mv(h.board);
+    out.frameScore = h.frameScore;
+    out.boardCanon = h.boardCanon;
     return out;
   }
 
@@ -667,28 +779,29 @@
     const k = (8 * SPF) / f.pitch;
     const margin = search + 1;
     const [bw, bh] = boxSize(f.box);
-    const dst = rectCorners([0, 0, bw, bh]).map(([x, y]) => [(x + margin) * k, (y + margin) * k]);
+    // Only the band the digits can be in, moved by whole pixels so the
+    // samples fall where a warp of the whole box would put them.
+    const ox = Math.floor(f.x0 * k), oy = Math.floor(f.y0 * k);
+    const dst = rectCorners([0, 0, bw, bh]).map(([x, y]) => [(x + margin) * k - ox, (y + margin) * k - oy]);
     const M = homography(quad, dst);
-    const ww = Math.ceil((bw + 2 * margin) * k), wh = Math.ceil((bh + 2 * margin) * k);
+    const ww = Math.min(Math.ceil((bw + 2 * margin) * k) - ox, Math.ceil((f.count * f.pitch * 1.06 + 2 * margin + 1) * k) + 2);
+    const wh = Math.min(Math.ceil((bh + 2 * margin) * k) - oy, Math.ceil((f.pitch + 2 * margin) * k) + 2);
     const wm = warp(gray, M, ww, wh);
     const W = wm.data;
     const steps = Math.floor(search * k);
-    const yBase = Math.round((f.y0 + margin) * k), xBase = (f.x0 + margin) * k;
-    const blurs = align ? [align.b] : BLURS.map((_, i) => i);
-    const pss = align ? [align.ps] : [0.97, 1.0, 1.03, 1.06];
-    const dys = [], dxs = [];
-    const r = align ? 1 : steps, step = !align && coarse ? 2 : 1;
-    for (let d = -r; d <= r; d += step) {
-      if (!align || Math.abs(align.dy + d) <= steps) dys.push(align ? align.dy + d : d);
-      if (!align || Math.abs(align.dx + d) <= steps) dxs.push(align ? align.dx + d : d);
-    }
+    const yBase = Math.round((f.y0 + margin) * k) - oy, xBase = (f.x0 + margin) * k - ox;
+    const ALL_B = BLURS.map((_, i) => i), ALL_PS = [0.97, 1.0, 1.03, 1.06];
+    const range = (r, step) => { const out = []; for (let d = -r; d <= r; d += step) out.push(d); return out; };
     const cache = new Map();
     const nwin = ww - TILE + 1;
     const vec = new Float32Array(D);
-    function scores(y, x) {
+    // Correlations of the window at (y, x) with blur b's ten templates,
+    // computed per blur as needed.
+    function scores(y, x, b) {
       const key = y * ww + x;
-      let s = cache.get(key);
-      if (s) return s;
+      let e = cache.get(key);
+      if (!e) { e = new Float32Array(BLURS.length * 10).fill(NaN); cache.set(key, e); }
+      if (!isNaN(e[b * 10])) return e;
       let mean = 0;
       for (let r = 0; r < TILE; r++) {
         const o = (y + r) * ww + x;
@@ -698,76 +811,94 @@
       let nn = 0;
       for (let i = 0; i < D; i++) { vec[i] -= mean; nn += vec[i] * vec[i]; }
       const inv = 1 / Math.max(Math.sqrt(nn), 1e-6);
-      s = new Float32Array(BLURS.length * 10).fill(-2);
-      for (const b of blurs)
-        for (let d = 0; d < 10; d++) {
-          const off = (b * 10 + d) * D;
-          let dot = 0;
-          for (let i = 0; i < D; i++) dot += vec[i] * TEMPLATES[off + i];
-          s[b * 10 + d] = dot * inv;
-        }
-      cache.set(key, s);
-      return s;
+      for (let d = 0; d < 10; d++) {
+        const off = (b * 10 + d) * D;
+        let dot = 0;
+        for (let i = 0; i < D; i++) dot += vec[i] * TEMPLATES[off + i];
+        e[b * 10 + d] = dot * inv;
+      }
+      return e;
     }
     let best = null;
-    const searchGrid = (dys, dxs) => {
-    for (const dy of dys) {
-      const y = yBase + dy;
-      if (y < 0 || y + TILE > wh) continue;
-      for (const ps of pss) {
-        const pitchPx = f.pitch * k * ps;
-        for (const dx of dxs) {
-          const xs = [];
-          let ok = true;
-          for (let i = 0; i < f.count; i++) {
-            const x = Math.round(Math.round(xBase + dx) + Math.round(i * pitchPx));
-            if (x < 0 || x >= nwin) { ok = false; break; }
-            xs.push(x);
-          }
-          if (!ok) continue;
-          const sc = xs.map((x) => scores(y, x));
-          for (const b of blurs) {
-            let total = 0;
-            for (const s of sc) {
-              let m = -2;
-              for (let d = 0; d < 10; d++) m = Math.max(m, s[b * 10 + d]);
-              total += m;
+    function searchGrid(dys, dxs, pss, blurs) {
+      for (const dy of dys) {
+        if (Math.abs(dy) > steps) continue;
+        const y = yBase + dy;
+        if (y < 0 || y + TILE > wh) continue;
+        for (const ps of pss) {
+          const pitchPx = f.pitch * k * ps;
+          for (const dx of dxs) {
+            if (Math.abs(dx) > steps) continue;
+            const xs = [];
+            let ok = true;
+            for (let i = 0; i < f.count; i++) {
+              const x = Math.round(Math.round(xBase + dx) + Math.round(i * pitchPx));
+              if (x < 0 || x >= nwin) { ok = false; break; }
+              xs.push(x);
             }
-            if (!best || total > best.total) best = { total, sc, b, dy, dx, ps };
+            if (!ok) continue;
+            for (const b of blurs) {
+              const sc = xs.map((x) => scores(y, x, b));
+              let total = 0;
+              for (const s of sc) {
+                let m = -2;
+                for (let d = 0; d < 10; d++) m = Math.max(m, s[b * 10 + d]);
+                total += m;
+              }
+              if (!best || total > best.total) best = { total, sc, b, dy, dx, ps };
+            }
           }
         }
       }
     }
-    };
-    searchGrid(dys, dxs);
-    const near = (v) => [v - 1, v, v + 1].filter((u) => Math.abs(u) <= steps);
-    if (best && step > 1) searchGrid(near(best.dy), near(best.dx));
-    // Tracking: climb from the last alignment while the best keeps moving.
-    for (let i = 0; align && best && i < 4; i++) {
-      const was = best;
-      searchGrid(near(best.dy), near(best.dx));
-      if (best === was) break;
+    const near = (v) => [v - 1, v, v + 1];
+    function climb(pss, blurs) {
+      for (let i = 0; best && i < 4; i++) {
+        const was = best;
+        searchGrid(near(best.dy), near(best.dx), pss, blurs);
+        if (best === was) break;
+      }
+    }
+    let out = null;
+    if (align) {
+      // Tracking: first the last alignment alone; if that reads surely, done.
+      searchGrid([align.dy], [align.dx], [align.ps], [align.b]);
+      out = result();
+      if (out.confidence < CONFIDENT[key]) { climb([align.ps], [align.b]); out = result(); }
+      else out.quick = true;
+    } else if (coarse) {
+      // A 2 px grid with one pitch and blur, then everything near the best.
+      searchGrid(range(steps, 2), range(steps, 2), [1.0], [1]);
+      if (best) { searchGrid(near(best.dy), near(best.dx), ALL_PS, ALL_B); climb(ALL_PS, ALL_B); }
+      out = result();
+    } else {
+      searchGrid(range(steps, 1), range(steps, 1), ALL_PS, ALL_B);
+      out = result();
     }
     wm.delete();
-    if (!best) return { value: null, digits: "", confidence: 0, detected, align: null };
-    let digits = "", conf = Infinity;
-    for (const s of best.sc) {
-      let i1 = 0, i2 = 1;
-      const row = Array.from({ length: 10 }, (_, d) => s[best.b * 10 + d]);
-      for (let d = 0; d < 10; d++) if (row[d] > row[i1]) i1 = d;
-      i2 = i1 === 0 ? 1 : 0;
-      for (let d = 0; d < 10; d++) if (d !== i1 && row[d] > row[i2]) i2 = d;
-      digits += String(i1);
-      const c = Math.min(1, Math.max(0, row[i1] - row[i2])) * Math.min(1, Math.max(0, row[i1]));
-      conf = Math.min(conf, c);
+    return out;
+
+    function result() {
+      if (!best) return { value: null, digits: "", confidence: 0, detected, align: null };
+      let digits = "", conf = Infinity;
+      for (const s of best.sc) {
+        let i1 = 0, i2 = 1;
+        const row = Array.from({ length: 10 }, (_, d) => s[best.b * 10 + d]);
+        for (let d = 0; d < 10; d++) if (row[d] > row[i1]) i1 = d;
+        i2 = i1 === 0 ? 1 : 0;
+        for (let d = 0; d < 10; d++) if (d !== i1 && row[d] > row[i2]) i2 = d;
+        digits += String(i1);
+        const c = Math.min(1, Math.max(0, row[i1] - row[i2])) * Math.min(1, Math.max(0, row[i1]));
+        conf = Math.min(conf, c);
+      }
+      return {
+        value: parseInt(digits, 10),
+        digits,
+        confidence: Math.round(conf * 1000) / 1000,
+        detected,
+        align: { dy: best.dy, dx: best.dx, ps: best.ps, b: best.b },
+      };
     }
-    return {
-      value: parseInt(digits, 10),
-      digits,
-      confidence: Math.round(conf * 1000) / 1000,
-      detected,
-      align: { dy: best.dy, dx: best.dx, ps: best.ps, b: best.b },
-    };
   }
 
   // ---------- board cells and pieces (see read.py, pieces.py) ----------
@@ -827,6 +958,38 @@
     return warpRect(rgba, boardCorners(hud), GRID_W * px, GRID_H * px);
   }
 
+  // boardCells(boardImage(rgba, hud, px)) without warping the whole board:
+  // samples only the middle of each cell, the same way warpPerspective would
+  // (bilinear, through the inverse map).
+  function boardCellsAt(rgba, corners, px = 16) {
+    const w = GRID_W * px, h = GRID_H * px;
+    const Minv = inv3(homography(corners, [[0, 0], [w, 0], [w, h], [0, h]]));
+    const d = rgba.data, W = rgba.cols, H = rgba.rows;
+    const at = (x, y, c) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : d[(y * W + x) * 4 + c]);
+    const vals = [];
+    for (let r = 0; r < GRID_H; r++)
+      for (let c = 0; c < GRID_W; c++) {
+        const ys = Math.floor(r * px + px * 0.25), ye = Math.floor((r + 1) * px - px * 0.25);
+        const xs = Math.floor(c * px + px * 0.25), xe = Math.floor((c + 1) * px - px * 0.25);
+        const v = [];
+        for (let y = ys; y < ye; y++)
+          for (let x = xs; x < xe; x++) {
+            const z = Minv[2][0] * x + Minv[2][1] * y + Minv[2][2];
+            const sx = (Minv[0][0] * x + Minv[0][1] * y + Minv[0][2]) / z, sy = (Minv[1][0] * x + Minv[1][1] * y + Minv[1][2]) / z;
+            const x0 = Math.floor(sx), y0 = Math.floor(sy), fx = sx - x0, fy = sy - y0;
+            let m = 0;
+            for (let ch = 0; ch < 3; ch++) {
+              const top = at(x0, y0, ch) * (1 - fx) + at(x0 + 1, y0, ch) * fx;
+              const bot = at(x0, y0 + 1, ch) * (1 - fx) + at(x0 + 1, y0 + 1, ch) * fx;
+              m = Math.max(m, Math.round(top * (1 - fy) + bot * fy));
+            }
+            v.push(m);
+          }
+        vals.push(median(v));
+      }
+    return cellRows(vals);
+  }
+
   function boardCells(boardRgba) {
     const px = boardRgba.cols / GRID_W, d = boardRgba.data, W = boardRgba.cols;
     const vals = [];
@@ -842,6 +1005,10 @@
           }
         vals.push(median(v));
       }
+    return cellRows(vals);
+  }
+
+  function cellRows(vals) {
     const thr = cellThreshold(vals);
     const rows = [];
     for (let r = 0; r < GRID_H; r++) {
@@ -1001,8 +1168,11 @@
     return r;
   }
 
+  // opts.timing: an object to add ms per stage to.
   function readAll(rgba, gray, huds, opts) {
-    const players = [], aligns = [], unsure = [];
+    const players = [], aligns = [], unsure = [], tm = opts.timing || {};
+    let quick = 0;
+    const clock = (k, t0) => (tm[k] = (tm[k] || 0) + performance.now() - t0);
     huds.forEach((hud, i) => {
       const prev = (opts.aligns && opts.aligns[i]) || {};
       const p = {
@@ -1011,8 +1181,10 @@
         fit_rms_px: Math.round(hud.rms * 100) / 100,
       };
       const al = {};
+      let t0 = performance.now();
       for (const key of ["score", "lines", "level"]) {
         let r = readField(gray, hud, key, prev[key] || null, 3, opts.coarse);
+        if (r.quick) quick++;
         // A tracked read that loses confidence gets a full search.
         if (prev[key] && r.confidence < CONFIDENT[key]) {
           if (opts.retry === "one") unsure.push([r.confidence / CONFIDENT[key], hud, p, al, key]);
@@ -1024,28 +1196,34 @@
         setField(p, al, key, r);
       }
       aligns.push(al);
+      clock("digits", t0);
+      t0 = performance.now();
       p.next = readNext(rgba, boxQuad(hud, "next")[0]);
+      clock("next", t0);
+      t0 = performance.now();
       if (opts.cells !== false) {
-        const b = boardImage(rgba, hud);
-        const rows = boardCells(b);
-        b.delete();
+        const rows = boardCellsAt(rgba, boardCorners(hud));
         const [board, piece] = splitPiece(rows);
         p.cells = rows;
         p.board = board;
         p.piece = piece;
       }
+      clock("board", t0);
       players.push(p);
     });
     if (unsure.length) {
+      const t0 = performance.now();
       const [, hud, p, al, key] = unsure.reduce((a, b) => (b[0] < a[0] ? b : a));
       const full = readField(gray, hud, key, null, 3, opts.coarse);
       if (full.confidence > p[key + "_confidence"]) setField(p, al, key, full);
+      clock("retry", t0);
     }
     return {
       width: rgba.cols,
       height: rgba.rows,
       players,
       aligns,
+      quick,
       huds: huds.map((h) => ({
         corners: boardCorners(h),
         boxes: Object.fromEntries(BOX_NAMES.map((n) => [n, boxQuad(h, n)])),
@@ -1060,41 +1238,113 @@
     al[key] = r.align;
   }
 
-  // Per-stream state for video: boxes are tracked frame to frame and the full
-  // detect runs every cfg.detectEvery seconds or when tracking loses a box.
-  // step(rgba, {t, retry, cells}) returns what analyze() does, plus
-  // mode: "detect" or "track".
+  // Per-stream state for video. Each frame the HUDs are followed in the
+  // cheapest way that works: nudge (patch matching), else re-find (findQuads
+  // in a window per box), else a full detect. A re-find runs at least every
+  // cfg.refindEvery seconds and a detect every cfg.detectEvery.
+  //
+  // step(rgba, o) takes a frame or a crop of one: o.offset is the crop's
+  // top-left and o.size the full frame's size. Everything returned is in
+  // full-frame coordinates. result.want is the crop to send next (null: the
+  // whole frame), result.mode how the HUDs were followed, result.timing ms
+  // per stage, result.quick how many digit fields read surely at last frame's
+  // alignment, without searching.
+  // o.t: seconds; o.retry: allow one full digit search for an unsure field.
+  const WANT_LEAD = 0.3, WANT_GRID = 32;
   function session(cfg = {}) {
-    const detectEvery = cfg.detectEvery ?? 2, maxSide = cfg.maxSide ?? 1280;
-    let huds = [], aligns = null, lastDetect = -Infinity, prev = null;
+    const detectEvery = cfg.detectEvery ?? 2, refindEvery = cfg.refindEvery ?? 1, maxSide = cfg.maxSide ?? 1280;
+    let huds = [], aligns = null, patches = null, prev = null, prevK = 0, prevOff = [0, 0], want = null;
+    let lastDetect = -Infinity, lastRefind = -Infinity;
     return {
       step(rgba, o = {}) {
-        const t = o.t ?? 0;
+        const T0 = performance.now(), timing = {};
+        const lap = (k, t0) => (timing[k] = (timing[k] || 0) + performance.now() - t0);
+        const t = o.t ?? 0, off = o.offset || [0, 0];
+        const size = o.size || [rgba.cols + off[0], rgba.rows + off[1]];
+        const whole = !off[0] && !off[1] && rgba.cols === size[0] && rgba.rows === size[1];
+
+        let t0 = performance.now();
         const gray = new cv.Mat();
         cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-        const [small, k] = shrink(gray);
-        let next = null, mode = "track";
-        if (huds.length && prev && prev.cols === small.cols && prev.rows === small.rows && t >= lastDetect && t - lastDetect < detectEvery) {
-          const shift = frameShift(prev, small, k);
-          if (shift) next = trackHuds(gray, huds, shift);
-        }
+        lap("gray", t0);
+
+        t0 = performance.now();
+        const [small, k] = shrink(gray, size[0]);
+        // Image motion in full-frame pixels, across a change of crop too.
+        const shift = prev && prevK === k ? frameShift(prev, prevOff, small, off, k) : null;
         if (prev) prev.delete();
-        prev = small;
+        prev = small; prevK = k; prevOff = off;
+        lap("shift", t0);
+
+        t0 = performance.now();
+        const local = huds.map((h) => shiftHud(h, -off[0], -off[1]));
+        const due = t < lastDetect || t - lastDetect >= detectEvery;
+        let next = null, mode = null;
+        if (huds.length && !(due && whole)) {
+          const sh = shift || [0, 0];
+          if (patches && t >= lastRefind && t - lastRefind < refindEvery) {
+            next = trackHuds(gray, local, sh, (g, h, s, i) => nudgeHud(g, h, s, patches[i], off));
+            if (next) mode = "nudge";
+          }
+          if (!next) {
+            next = trackHuds(gray, local, sh);
+            if (next) mode = "refind";
+          }
+        }
         if (!next) {
           next = detect(rgba, gray, maxSide);
           mode = "detect";
           lastDetect = t;
           if (next.length !== huds.length) aligns = null;
         }
-        huds = next;
-        const r = readAll(rgba, gray, huds, { aligns, retry: o.retry ? "one" : false, coarse: true, cells: o.cells });
+        if (mode !== "nudge") {
+          freePatches(patches);
+          patches = next.map((h) => cutPatches(gray, h, off));
+          lastRefind = t;
+        }
+        lap("track", t0);
+
+        const r = readAll(rgba, gray, next, { aligns, retry: o.retry ? "one" : false, coarse: true, cells: o.cells, timing });
         gray.delete();
+
+        huds = next.map((h) => shiftHud(h, off[0], off[1]));
         aligns = huds.length ? r.aligns : null;
+        const mv = (q) => q.map(([x, y]) => [x + off[0], y + off[1]]);
+        r.players.forEach((p) => (p.board_corners = mv(p.board_corners).map(([x, y]) => [r1(x), r1(y)])));
+        r.huds = r.huds.map((h) => ({ corners: mv(h.corners), boxes: Object.fromEntries(Object.entries(h.boxes).map(([n, [q, seen]]) => [n, [mv(q), seen]])) }));
+        r.width = size[0]; r.height = size[1];
+        r.crop = whole ? null : [off[0], off[1], rgba.cols, rgba.rows];
+        want = huds.length && t - lastDetect < detectEvery - WANT_LEAD ? wantRect(huds, size, want) : null;
+        r.want = want;
         r.mode = mode;
+        timing.total = performance.now() - T0;
+        r.timing = timing;
         return r;
       },
-      reset() { huds = []; aligns = null; lastDetect = -Infinity; if (prev) prev.delete(); prev = null; },
+      reset() {
+        huds = []; aligns = null; want = null; prevK = 0;
+        freePatches(patches); patches = null;
+        if (prev) prev.delete();
+        prev = null;
+        lastDetect = lastRefind = -Infinity;
+      },
     };
+  }
+
+  // The part of the frame worth sending: every HUD with room for shake.
+  // Sticky, so the crop (and the frame-shift estimate) stays put while the
+  // HUDs stay well inside it.
+  function wantRect(huds, [W, H], prev) {
+    const pts = huds.flatMap((h) => [...BOX_NAMES.flatMap((n) => boxQuad(h, n)[0]), ...boardCorners(h)]);
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const pad = 0.15 * Math.max(x1 - x0, y1 - y0), keep = 0.05 * Math.max(x1 - x0, y1 - y0);
+    if (prev && x0 - keep >= prev[0] && y0 - keep >= prev[1] && x1 + keep <= prev[0] + prev[2] && y1 + keep <= prev[1] + prev[3]) return prev;
+    const g = WANT_GRID;
+    const a = Math.max(0, Math.floor((x0 - pad) / g) * g), b = Math.max(0, Math.floor((y0 - pad) / g) * g);
+    const c = Math.min(W, Math.ceil((x1 + pad) / g) * g), d = Math.min(H, Math.ceil((y1 + pad) / g) * g);
+    if (c - a < 32 || d - b < 32 || (c - a) * (d - b) > 0.7 * W * H) return null;
+    return [a, b, c - a, d - b];
   }
 
   return { analyze, session, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
