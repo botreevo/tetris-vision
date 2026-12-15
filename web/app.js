@@ -100,11 +100,18 @@ worker.onmessage = (e) => {
   pictures.delete(m.id);
   if (m.id < firstId) { if (pic && pic.close) pic.close(); return; } // from before the last reset
   if (pic) { if (shown && shown.close) shown.close(); shown = pic; }
-  if (m.error) { $("status").textContent = "Error: " + m.error; return; }
-  if (DEBUG) debugAdd(m);
+  if (m.error) {
+    $("status").textContent = "Error: " + m.error;
+    if (DEBUG) DebugLog.note("worker error", { message: m.error });
+    return;
+  }
+  if (DEBUG) { debugAdd(m); if (source !== "image") DebugLog.frame(m, pic, inFlight); }
   onResult(m.result, m.ms, m.t);
 };
-worker.onerror = (e) => ($("status").textContent = "Worker failed: " + e.message);
+worker.onerror = (e) => {
+  $("status").textContent = "Worker failed: " + e.message;
+  if (DEBUG) DebugLog.note("worker failed", { message: e.message });
+};
 
 function frameSize(w, h) {
   const s = Math.min(1, CAPTURE_MAX / Math.max(w, h));
@@ -160,7 +167,11 @@ function grabPixels(el, w, h, [x, y, cw, ch] = [0, 0, w, h]) {
 // Only send each video frame once, where the browser says when there's a new one.
 const RVFC = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
 let fresh = !RVFC;
-function onVideoFrame() { fresh = true; video.requestVideoFrameCallback(onVideoFrame); }
+function onVideoFrame() {
+  fresh = true;
+  if (DEBUG) DebugLog.videoFrame();
+  video.requestVideoFrameCallback(onVideoFrame);
+}
 if (RVFC) video.requestVideoFrameCallback(onVideoFrame);
 
 function tick() {
@@ -192,6 +203,7 @@ function onResult(r, ms, t) {
   r.players.forEach((p, i) => {
     const u = tracks[i].update(t, p);
     changed = changed || u.changed;
+    if (u.event && DEBUG) DebugLog.event(u.event, i + 1);
     if (u.event && recording) { u.event.player = i + 1; recording.events.push(u.event); } // times made relative at download
   });
   if (recording) {
@@ -273,8 +285,10 @@ async function startCamera() {
     });
   } catch (e) {
     $("status").textContent = "Camera unavailable: " + e.message;
+    if (DEBUG) DebugLog.note("camera unavailable", { message: e.message });
     return;
   }
+  if (DEBUG) DebugLog.camera(stream);
   video.srcObject = stream;
   await video.play();
   source = "camera";
@@ -285,6 +299,7 @@ async function startCamera() {
 }
 
 function stopSource() {
+  if (DEBUG && source) DebugLog.note("stop", { source });
   if (recording) stopRecording();
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   if (source === "video") { video.pause(); URL.revokeObjectURL(video.src); }
@@ -304,6 +319,7 @@ $("file").onchange = async (e) => {
   if (!f || !ready) return;
   stopSource();
   resetTracking();
+  if (DEBUG) DebugLog.note("file", { type: f.type, bytes: f.size });
   if (f.type.startsWith("video/")) {
     video.src = URL.createObjectURL(f);
     await video.play().catch(() => {});
@@ -331,6 +347,7 @@ $("file").onchange = async (e) => {
 
 // ---------- recording ----------
 async function startRecording() {
+  if (DEBUG) DebugLog.note("record start");
   recording = { t0: source === "video" ? 0 : performance.now() / 1000, started: new Date().toISOString(), source, entries: [], events: [], frames: 0 };
   tracks = [];
   $("record").textContent = "Stop recording";
@@ -342,6 +359,7 @@ async function startRecording() {
 
 function stopRecording() {
   if (!recording) return;
+  if (DEBUG) DebugLog.note("record stop");
   lastRecording = recording;
   recording = null;
   $("record").textContent = "Record";
@@ -385,6 +403,8 @@ $("download").onclick = () => {
 window.addEventListener("beforeunload", (e) => { if (recording && recording.entries.length) { e.preventDefault(); e.returnValue = ""; } });
 
 // ---------- ?debug: where the time goes, averaged over each second ----------
+// (and a log of the whole session to download: see debug.js)
+if (DEBUG) DebugLog.begin();
 let dbg = null;
 const DEBUG_ROWS = ["capture (page)", "round trip", "worker", ...["gray", "shift", "track", "digits", "retry", "next", "board"].map((k) => "  " + k), "pixels sent %", "quick reads"];
 function debugAdd(m) {

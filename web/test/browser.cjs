@@ -31,7 +31,13 @@ const path = require("path");
   const rec = JSON.parse(fs.readFileSync(file));
   console.log(await page.textContent("#fps"));
   const dbg = await page.$("#debug"); // with ?debug in URL
-  if (dbg) console.log(await dbg.textContent());
+  if (dbg) {
+    console.log(await dbg.textContent());
+    const [dl2] = await Promise.all([page.waitForEvent("download"), page.click("#debuglog")]);
+    const f2 = path.join(out, dl2.suggestedFilename());
+    await dl2.saveAs(f2);
+    console.log("debug log:", f2, fs.statSync(f2).size, "bytes");
+  }
   console.log(`recorded ${rec.entries.length} states over ${rec.frames} frames; events:`, JSON.stringify(rec.events));
   const last = rec.entries[rec.entries.length - 1];
   console.log("last state:", JSON.stringify(last && last.players.map((p) => ({ score: p.score, lines: p.lines, level: p.level, next: p.next, piece: p.piece && p.piece.type }))));
