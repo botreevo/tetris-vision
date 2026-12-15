@@ -1057,8 +1057,9 @@
   // Each filled cell is '1' white centre (T, O, I), '2' solid colour A
   // (J, S), '3' solid colour B (L, Z) or '#' unsure.
   const STYLE_OF = { T: "1", O: "1", I: "1", J: "2", S: "2", L: "3", Z: "3" };
-  const MERGE_FLOOR = 15, MERGE_SPREAD = 1.0, SPREAD_MAX = 30, PIECE_NEAR = 50;
-  const HOLLOW_CHROMA = 70, HOLLOW_SCORE = 15, MIX_MARGIN = 8, SOLID_FIT = 40;
+  const MERGE_FLOOR = 15, MERGE_SPREAD = 1.0, SPREAD_MAX = 30, PIECE_NEAR = 50, TWIN = 20;
+  const MEMORY_NEAR = 35, MEMORY_RATE = 0.2;
+  const HOLLOW_CHROMA = 100, HOLLOW_SHIFT = 14, HOLLOW_RATIO = 1.5, MIX_MARGIN = 8, SOLID_FIT = 40;
 
   // Per filled cell (key r * 10 + c): mean RGB of its centre (middle 6x6 of
   // 16 px) and of its rim (the band 2-4 px in, without its corners), sampled
@@ -1152,6 +1153,12 @@
     return [out, st.map((x) => x[0]), st.map((x) => x[1])];
   }
 
+  // How far a group's rim is from its centre's colour scaled to fit.
+  function rimShift(c) {
+    const t = (c[0] * c[3] + c[1] * c[4] + c[2] * c[5]) / Math.max(c[0] * c[0] + c[1] * c[1] + c[2] * c[2], 1e-9);
+    return Math.hypot(c[3] - t * c[0], c[4] - t * c[1], c[5] - t * c[2]);
+  }
+
   // How badly rim = a*colour + b*white fits, with a, b >= 0.
   function mixResidual(rim, white, colour) {
     const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
@@ -1167,13 +1174,14 @@
     return best;
   }
 
-  function nameClusters(cents, hint) {
+  // memory: style -> the centre colour it had in recent frames, or null.
+  function nameClusters(cents, hint, memory) {
     const names = cents.map(() => "#");
-    const mean3 = (v, o) => (v[o] + v[o + 1] + v[o + 2]) / 3;
-    const score = cents.map((c) => chroma(c, 3) - chroma(c) + mean3(c, 0) - mean3(c, 3));
-    const g = argBest(cents.length, (i) => score[i], (u, v) => u > v);
-    const second = Math.max(-1e9, ...score.filter((_, i) => i !== g));
-    if (score[g] >= HOLLOW_SCORE && score[g] >= second + 10 && chroma(cents[g]) < HOLLOW_CHROMA) names[g] = "1";
+    // Style 1: the group whose rim least looks like a dimmer copy of its centre.
+    const shift = cents.map(rimShift);
+    const g = argBest(cents.length, (i) => shift[i], (u, v) => u > v);
+    const second = Math.max(0, ...shift.filter((_, i) => i !== g));
+    if (shift[g] >= HOLLOW_SHIFT && shift[g] >= HOLLOW_RATIO * second && chroma(cents[g]) < HOLLOW_CHROMA) names[g] = "1";
     let rest = names.flatMap((n, i) => (n === "#" ? [i] : []));
     if (names.includes("1") && rest.length) {
       const hollow = cents[names.indexOf("1")];
@@ -1183,19 +1191,37 @@
         if (res.get(order[1]) - res.get(order[0]) > MIX_MARGIN) { names[order[0]] = "2"; names[order[1]] = "3"; }
       } else if (res.get(order[0]) < SOLID_FIT) names[order[0]] = "2";
     }
+    const ctr = (i, j) => fdist(cents[i].slice(0, 3), cents[j].slice(0, 3));
     if (hint && names.includes("#") && !names.includes(hint[1])) {
-      const d = cents.map((c, i) => [fdist(c.slice(0, 3), hint[0]), i]).sort((a, b) => a[0] - b[0]);
-      if (d[0][0] < PIECE_NEAR && (d.length === 1 || d[1][0] - d[0][0] > 15) && names[d[0][1]] === "#") names[d[0][1]] = hint[1];
+      const near = cents.flatMap((c, i) => (fdist(c.slice(0, 3), hint[0]) < PIECE_NEAR ? [i] : []));
+      if (near.length && near.every((i) => names[i] === "#") && near.every((i) => near.every((j) => ctr(i, j) < TWIN))) near.forEach((i) => (names[i] = hint[1]));
+    }
+    // A group whose centre matches one named group's (and no other's).
+    for (let i = 0; i < cents.length; i++) {
+      if (names[i] !== "#") continue;
+      const named = cents.map((_, j) => j).filter((j) => names[j] !== "#");
+      const close = new Set(named.filter((j) => ctr(i, j) < TWIN).map((j) => names[j]));
+      const far = named.filter((j) => !close.has(names[j])).every((j) => ctr(i, j) > 2 * TWIN);
+      if (close.size === 1 && far) names[i] = [...close][0];
+    }
+    // What recent frames saw.
+    if (memory) {
+      const ms = Object.entries(memory);
+      for (let i = 0; i < cents.length; i++) {
+        if (names[i] !== "#" || !ms.length) continue;
+        const d = ms.map(([st, v]) => [fdist(cents[i].slice(0, 3), v), st]).sort((a, b) => a[0] - b[0]);
+        if (d[0][0] < MEMORY_NEAR && (d.length === 1 || d[1][0] - d[0][0] > 15)) names[i] = d[0][1];
+      }
     }
     rest = names.flatMap((n, i) => (n === "#" ? [i] : []));
     const free = ["2", "3"].filter((s) => !names.includes(s));
-    if (rest.length === 1 && free.length === 1 && names.includes("1")) names[rest[0]] = free[0];
+    if (rest.length === 1 && free.length === 1 && (names.includes("1") || shift[rest[0]] < HOLLOW_SHIFT)) names[rest[0]] = free[0];
     return names;
   }
 
   // rows: cells ('#' filled); piece: from splitPiece. Returns rows of
   // '.', '1', '2', '3', '#'.
-  function cellStyles(feats, rows, piece) {
+  function cellStyles(feats, rows, piece, memory) {
     const style = new Map(), pcells = new Set();
     let hint = null;
     if (piece) {
@@ -1208,10 +1234,23 @@
     if (left.length) {
       const X = left.map((k) => feats.get(k));
       const [lab, cents, spreads] = styleClusters(X);
-      const names = nameClusters(cents, hint).map((n, i) => (spreads[i] <= SPREAD_MAX ? n : "#"));
+      const names = nameClusters(cents, hint, memory).map((n, i) => (spreads[i] <= SPREAD_MAX ? n : "#"));
       left.forEach((k, i) => style.set(k, names[lab[i]]));
     }
     return rows.map((row, r) => [...row].map((ch, c) => (ch === "#" ? style.get(r * 10 + c) || "#" : ".")).join(""));
+  }
+
+  // A board's colour memory ({level, colours: style -> RGB}) after this
+  // frame; a new level (read with confidence) starts it afresh.
+  function remember(memory, palette, level) {
+    if (!memory || (level !== null && memory.level !== null && memory.level !== level)) memory = { level, colours: {} };
+    else memory = { level: memory.level, colours: { ...memory.colours } };
+    if (level !== null) memory.level = level;
+    for (const [st, rgb] of Object.entries(palette)) {
+      const old = memory.colours[st];
+      memory.colours[st] = old ? old.map((o, i) => o + (rgb[i] - o) * MEMORY_RATE) : rgb.slice();
+    }
+    return memory;
   }
 
   // Mean centre colour (RGB) of each style seen.
@@ -1415,8 +1454,10 @@
         p.cells = rows;
         p.board = board;
         p.piece = piece;
-        p.styles = cellStyles(feats, rows, piece); // filled cells as 1/2/3, '#' unsure
+        const mem = prev.colours || null; // carried from the last frame, in a stream
+        p.styles = cellStyles(feats, rows, piece, mem && mem.colours); // filled cells as 1/2/3, '#' unsure
         p.palette = paletteColours(p.styles, feats); // style -> RGB
+        al.colours = remember(mem, p.palette, p.level_ok ? p.level : null);
       }
       clock("board", t0);
       players.push(p);

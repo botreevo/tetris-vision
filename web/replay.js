@@ -24,8 +24,8 @@ const BoardArt = (() => {
     const g = Math.max(1, Math.round(cell / 10)); // gap between blocks
     const s = cell - g;
     if (style === "#") {
-      ctx.strokeStyle = "#888"; ctx.lineWidth = 1;
-      ctx.strokeRect(x + 1.5, y + 1.5, s - 2, s - 2);
+      // Filled, colour unsure: a plain grey block.
+      ctx.fillStyle = "#8a8f99"; ctx.fillRect(x, y, s, s);
       return;
     }
     if (style === "1") {

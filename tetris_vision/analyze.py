@@ -11,7 +11,7 @@ from .hud import BOTTOM, Hud, fit_huds
 from .quads import find_quads
 from .read import board_cells, read_field, rectify_board
 from .pieces import read_next, split_piece
-from .colours import cell_features, cell_styles, palette_colours
+from .colours import cell_features, cell_styles, palette_colours, remember
 from .refine import refine_bottom
 
 MAX_SIDE = 1920  # larger photos are downscaled for box detection
@@ -41,7 +41,9 @@ def detect(image: np.ndarray) -> list[Hud]:
     return huds
 
 
-def analyze(image: np.ndarray, huds: list[Hud] | None = None, cells: bool = True) -> dict[str, Any]:
+def analyze(image: np.ndarray, huds: list[Hud] | None = None, cells: bool = True, memories: list | None = None) -> dict[str, Any]:
+    """`memories`: per player, colour memory carried between video frames
+    (see colours.remember); updated in place."""
     if huds is None:
         huds = detect(image)
     players = []
@@ -65,8 +67,14 @@ def analyze(image: np.ndarray, huds: list[Hud] | None = None, cells: bool = True
             p["cells"] = rows  # everything filled, falling piece included
             p["board"] = board  # locked cells only
             p["piece"] = piece  # falling piece, or None
-            p["styles"] = cell_styles(feats, rows, piece)  # cells as 1/2/3, '#' unsure
+            i = len(players)
+            mem = memories[i] if memories is not None and i < len(memories) else None
+            p["styles"] = cell_styles(feats, rows, piece, mem and mem["colours"])  # cells as 1/2/3, '#' unsure
             p["palette"] = palette_colours(p["styles"], feats)  # style -> RGB
+            if memories is not None:
+                while len(memories) <= i:
+                    memories.append(None)
+                memories[i] = remember(mem, p["palette"], p["level"] if p["level_ok"] else None)
         players.append(p)
     return {"width": image.shape[1], "height": image.shape[0], "players": players}
 

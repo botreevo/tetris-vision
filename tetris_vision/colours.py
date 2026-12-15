@@ -31,8 +31,12 @@ MERGE_FLOOR = 15.0  # groups closer than this (6-value feature distance) are one
 MERGE_SPREAD = 1.0  # ... or closer than this many times their spreads
 SPREAD_MAX = 30.0  # a group more spread out than this is a mix of styles: not named
 PIECE_NEAR = 50.0  # a cluster whose centre colour is this close to the falling piece's
-HOLLOW_CHROMA = 70.0  # style 1's centre is never more colourful than this
-HOLLOW_SCORE = 15.0  # how clearly style 1's rim outdoes its centre (see _name_clusters)
+TWIN = 20.0  # groups whose centre colours are this close are the same style
+MEMORY_NEAR = 35.0  # a group this close to a style's recent colour is that style
+MEMORY_RATE = 0.2
+HOLLOW_CHROMA = 100.0  # style 1's centre is never more colourful than this
+HOLLOW_SHIFT = 14.0  # style 1's rim is at least this far from its centre's colour (see _rim_shift)
+HOLLOW_RATIO = 1.5  # ... and this many times further than any other group's
 MIX_MARGIN = 8.0  # how much better colour A must explain style 1's rim than B
 SOLID_FIT = 40.0  # a lone solid colour is A only if it explains style 1's rim this well
 
@@ -130,6 +134,13 @@ def _clusters(X: np.ndarray) -> tuple[np.ndarray, list[np.ndarray], list[float]]
     return out, cents, spreads
 
 
+def _rim_shift(c: np.ndarray) -> float:
+    """How far a group's rim is from its centre's colour scaled to fit."""
+    cen, rim = c[:3], c[3:]
+    t = float(cen @ rim) / max(float(cen @ cen), 1e-9)
+    return float(np.linalg.norm(rim - t * cen))
+
+
 def _mix_residual(rim: np.ndarray, white: np.ndarray, colour: np.ndarray) -> float:
     """How badly rim = a*colour + b*white fits, with a, b >= 0."""
     A = np.stack([colour, white], axis=1)
@@ -144,17 +155,19 @@ def _mix_residual(rim: np.ndarray, white: np.ndarray, colour: np.ndarray) -> flo
     return best
 
 
-def _name_clusters(cents: list[np.ndarray], hint: tuple[np.ndarray, str] | None) -> list[str]:
+def _name_clusters(cents: list[np.ndarray], hint: tuple[np.ndarray, str] | None, memory: dict | None = None) -> list[str]:
     """Style for each cluster of locked cells ('#' if unclear). `hint`: the
-    falling piece's mean centre colour and its style."""
+    falling piece's mean centre colour and its style. `memory`: style -> the
+    centre colour it had in recent frames at this level, if known."""
     names = ["#"] * len(cents)
-    # Style 1 is the group whose rim is most clearly more colourful than its
-    # centre and whose centre is most clearly brighter than its rim, if it
-    # stands out from the rest on that.
-    score = [_chroma(c[3:]) - _chroma(c[:3]) + float(c[:3].mean() - c[3:].mean()) for c in cents]
-    g = int(np.argmax(score))
-    second = max((score[i] for i in range(len(cents)) if i != g), default=-1e9)
-    if score[g] >= HOLLOW_SCORE and score[g] >= second + 10 and _chroma(cents[g][:3]) < HOLLOW_CHROMA:
+    # Style 1 is the group whose rim least looks like a darker copy of its
+    # centre: a solid block's rim is its own colour dimmed by blur, but style
+    # 1's rim is colour A around a white centre. (Its centre may look any
+    # tint of white, as the camera's white balance has it.)
+    shift = [_rim_shift(c) for c in cents]
+    g = int(np.argmax(shift))
+    second = max((shift[i] for i in range(len(cents)) if i != g), default=0.0)
+    if shift[g] >= HOLLOW_SHIFT and shift[g] >= HOLLOW_RATIO * second and _chroma(cents[g][:3]) < HOLLOW_CHROMA:
         names[g] = "1"
     rest = [i for i, n in enumerate(names) if n == "#"]
     if "1" in names and rest:
@@ -169,19 +182,43 @@ def _name_clusters(cents: list[np.ndarray], hint: tuple[np.ndarray, str] | None)
             names[order[0]] = "2"
     # What the looks leave open, the falling piece may settle: the nearest
     # unnamed group by centre colour, if its style is still free.
+    # (Several groups can share a centre colour when their rims differ, say
+    # at the board's edge: they all take it, if they are the only ones near.)
+    ctr = lambda i, j: float(np.linalg.norm(cents[i][:3] - cents[j][:3]))  # noqa: E731
     if hint is not None and "#" in names and hint[1] not in names:
-        d = sorted((float(np.linalg.norm(c[:3] - hint[0])), i) for i, c in enumerate(cents))
-        if d[0][0] < PIECE_NEAR and (len(d) == 1 or d[1][0] - d[0][0] > 15) and names[d[0][1]] == "#":
-            names[d[0][1]] = hint[1]
+        near = [i for i, c in enumerate(cents) if float(np.linalg.norm(c[:3] - hint[0])) < PIECE_NEAR]
+        if near and all(names[i] == "#" for i in near) and all(ctr(i, j) < TWIN for i in near for j in near):
+            for i in near:
+                names[i] = hint[1]
+    # A group whose centre matches one named group's (and no other's) is that
+    # style too.
+    for i in range(len(cents)):
+        if names[i] != "#":
+            continue
+        close = {names[j] for j in range(len(cents)) if names[j] != "#" and ctr(i, j) < TWIN}
+        far = all(ctr(i, j) > 2 * TWIN for j in range(len(cents)) if names[j] != "#" and names[j] not in close)
+        if len(close) == 1 and far:
+            names[i] = close.pop()
+    # What recent frames saw: a group close to one remembered style's colour
+    # and clearly closer to it than to the others.
+    for i in range(len(cents)):
+        if names[i] != "#" or not memory:
+            continue
+        d = sorted((float(np.linalg.norm(cents[i][:3] - np.asarray(v))), st) for st, v in memory.items())
+        if d[0][0] < MEMORY_NEAR and (len(d) == 1 or d[1][0] - d[0][0] > 15):
+            names[i] = d[0][1]
+    # One solid style named and one group left that doesn't look like style
+    # 1: the other solid style.
     rest = [i for i, n in enumerate(names) if n == "#"]
     free = [s for s in ("2", "3") if s not in names]
-    if len(rest) == 1 and len(free) == 1 and "1" in names:
+    if len(rest) == 1 and len(free) == 1 and ("1" in names or shift[rest[0]] < HOLLOW_SHIFT):
         names[rest[0]] = free[0]
     return names
 
 
-def cell_styles(feats: dict[tuple[int, int], np.ndarray], rows: list[str], piece: dict | None = None) -> list[str]:
-    """Board rows with each filled cell as '1', '2', '3' or '#' (unknown)."""
+def cell_styles(feats: dict[tuple[int, int], np.ndarray], rows: list[str], piece: dict | None = None, memory: dict | None = None) -> list[str]:
+    """Board rows with each filled cell as '1', '2', '3' or '#' (unknown).
+    `memory`: style -> recent centre colour (see remember)."""
     style = {}
     pcells = set()
     hint = None
@@ -197,7 +234,7 @@ def cell_styles(feats: dict[tuple[int, int], np.ndarray], rows: list[str], piece
     if left:
         X = np.array([feats[k] for k in left])
         lab, cents, spreads = _clusters(X)
-        names = _name_clusters(cents, hint)
+        names = _name_clusters(cents, hint, memory)
         names = [n if sp <= SPREAD_MAX else "#" for n, sp in zip(names, spreads)]
         for i, k in enumerate(left):
             style[k] = names[lab[i]]
@@ -212,3 +249,18 @@ def palette_colours(styles: list[str], feats: dict) -> dict[str, list[int]]:
         if f:
             out[s] = [int(round(v)) for v in np.mean(f, axis=0)]
     return out
+
+
+def remember(memory: dict | None, palette: dict[str, list[int]], level: int | None) -> dict:
+    """Update a board's colour memory ({"level": ..., "colours": style ->
+    RGB}) from this frame's palette. A new level (read with confidence)
+    starts it afresh, since the colours change with the level."""
+    if memory is None or (level is not None and memory.get("level") not in (None, level)):
+        memory = {"level": level, "colours": {}}
+    if level is not None:
+        memory["level"] = level
+    cols = memory["colours"]
+    for st, rgb in palette.items():
+        old = cols.get(st)
+        cols[st] = list(rgb) if old is None else [o + (n - o) * MEMORY_RATE for o, n in zip(old, rgb)]
+    return memory

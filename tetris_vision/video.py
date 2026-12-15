@@ -146,6 +146,7 @@ def run(
     huds = None
     last_detect = -1e9
     tracks: list[PlayerTrack] = []
+    memories: list = []  # per player: recent block colours (colours.remember)
     for t, frame in frames(path, fps):
         if huds is None or moving or t - last_detect >= redetect_every or not huds:
             new = detect(frame)
@@ -155,7 +156,7 @@ def run(
             last_detect = t
         if not huds:
             continue
-        res = analyze(frame, huds, cells=cells)
+        res = analyze(frame, huds, cells=cells, memories=memories)
         while len(tracks) < len(res["players"]):
             tracks.append(PlayerTrack())
         for tr, p in zip(tracks, res["players"]):

@@ -101,12 +101,14 @@ Colours A and B change with the level. So rather than recording raw colours, eac
 
 - The falling piece's style comes from its shape.
 - Each locked cell is described by the mean colour of its centre and of its rim. The cells are clustered into up to three groups. Two groups merge when they are closer than their own spread, because exposure shrinks both together.
-- Style 1 is the group whose rim is clearly more colourful than its centre, and whose centre is clearly brighter than its rim. Colour A is the solid colour that, mixed with that white, best explains style 1's rim.
-- What that leaves open, the falling piece's colour may settle. A group that is still unclear, or too spread out to be one style, is `#`.
+- Style 1 is the group whose rim least looks like a dimmer copy of its centre. A solid block's rim is its own colour, darkened by blur, but style 1's rim is colour A around a white centre. That white can look any tint, depending on the camera's white balance. Colour A is the solid colour that, mixed with that white, best explains style 1's rim.
+- What that leaves open, the falling piece's colour may settle. Groups with the same centre colour (their rims can differ, say at the board's edge) take the same style.
+- In a stream, each board remembers its styles' colours at the current level, so a group the looks can't name (a board with only one solid colour on it, say) takes the style whose recent colour it matches.
+- A group that is still unclear, or too spread out to be one style, is `#`.
 
 The web app smooths the styles per cell over frames. A piece seen landing votes strongly for its cells' style, and the votes move down with the rows when lines clear.
 
-On the reference frame every cell's style is right. On simulated phone photos, 89.5% of filled cells get the right style and 3.4% a wrong one at mild angles, and 91.6% and 2.1% at hard angles (60 photos each; the rest are `#`). Most wrong ones are in over-exposed photos, where white and the pale colour B both clip to white. In the live fake-camera test, the recorded boards' 2,200 styled cells were all right, with 2 left unsure. On snapshots from a real phone session (level 2: magenta, cyan and white), boards with all three styles on screen come out right. A board showing only one solid colour gets `#` until a piece lands.
+On the reference frame every cell's style is right. On simulated phone photos, 89.6% of filled cells get the right style and 2.0% a wrong one at mild angles, and 92.5% and 1.9% at hard angles (60 photos each; the rest are `#`). Most wrong ones are in over-exposed photos, where white and the pale colour B both clip to white. In the live fake-camera test, the recorded boards' 2,200 styled cells were all right, with 2 left unsure. On snapshots from real phone sessions (levels 2 and 4: magenta, cyan and white), boards with all three styles on screen come out right. A lone frame with only one solid colour on the board stays `#`; in a stream, the remembered colours settle it.
 
 ## Accuracy
 
