@@ -284,8 +284,8 @@
     return 255;
   }
 
-  function findQuads(gray, minArea = 120) {
-    const h = gray.rows, w = gray.cols, maxArea = 0.25 * h * w;
+  function findQuads(gray, minArea = 120, maxFrac = 0.25) {
+    const h = gray.rows, w = gray.cols, maxArea = maxFrac * h * w;
     const hi = percentile8(gray, 99.5);
     const masks = [];
     for (const frac of [0.45, 0.6, 0.75, 0.88]) {
@@ -329,7 +329,7 @@
   }
 
   function median(a) {
-    const s = a.slice().sort((x, y) => x - y);
+    const s = Float64Array.from(a).sort();
     const n = s.length;
     return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
   }
@@ -387,11 +387,22 @@
   }
 
   function makeHud(H, boxes, rms) {
-    return { H, boxes, rms, board: null, frameScore: 0 };
+    return { H, boxes, rms, board: null, frameScore: 0, boardCanon: null };
   }
   function boardCorners(hud) { return hud.board || apply(hud.H, rectCorners(GRID)); }
   function boxQuad(hud, name) {
     return hud.boxes[name] ? [hud.boxes[name], true] : [apply(hud.H, rectCorners(BOXES[name])), false];
+  }
+
+  function finishHud(H, m, quads) {
+    const names = Object.keys(m);
+    const src = names.flatMap((n) => rectCorners(BOXES[n]));
+    const dst = names.flatMap((n) => quads[m[n][0]]);
+    const proj = apply(H, src);
+    const rms = Math.sqrt(proj.reduce((s, p, i) => s + dist(p, dst[i]) ** 2, 0) / proj.length);
+    const boxes = {};
+    for (const n of names) boxes[n] = quads[m[n][0]];
+    return makeHud(H, boxes, rms);
   }
 
   function fitHuds(quads, minBoxes = 2, maxPlayers = 4) {
@@ -423,15 +434,8 @@
         if (Object.keys(m2).length < Object.keys(m).length) break;
         H = H2; m = m2;
       }
-      const names = Object.keys(m);
-      const src = names.flatMap((n) => rectCorners(BOXES[n]));
-      const dst = names.flatMap((n) => quads[m[n][0]]);
-      const proj = apply(H, src);
-      const rms = Math.sqrt(proj.reduce((s, p, i) => s + dist(p, dst[i]) ** 2, 0) / proj.length);
-      const boxes = {};
-      for (const n of names) boxes[n] = quads[m[n][0]];
-      huds.push(makeHud(H, boxes, rms));
-      for (const n of names) used.add(m[n][0]);
+      huds.push(finishHud(H, m, quads));
+      for (const n of Object.keys(m)) used.add(m[n][0]);
     }
     huds.sort((a, b) => mean2(boardCorners(a))[0] - mean2(boardCorners(b))[0]);
     sharePerspective(huds);
@@ -470,6 +474,90 @@
       const d = offsets.get(h);
       h.H = mul3(Hj, [[1, 0, d[0]], [0, 1, d[1]], [0, 0, 1]]);
     }
+  }
+
+  // ---------- tracking between frames (web only) ----------
+  // Re-find each box in a small window around where it was last frame, then
+  // refit. Much cheaper than findQuads on the whole frame. Returns null if a
+  // HUD can't be followed, and the caller falls back to detect().
+  const TRACK_MARGIN = 0.4, TRACK_PX = 120, SHIFT_W = 240, SHIFT_INSET = 0.2;
+
+  // The whole picture's shift since the last frame, from a 1/8-scale frame:
+  // phones shake by tens of pixels a frame, more than the box windows allow.
+  function shrink(gray) {
+    const k = SHIFT_W / gray.cols, out = new cv.Mat();
+    cv.resize(gray, out, new cv.Size(SHIFT_W, Math.round(gray.rows * k)), 0, 0, cv.INTER_AREA);
+    return [out, k];
+  }
+  function frameShift(prev, cur, k) {
+    const ix = Math.round(prev.cols * SHIFT_INSET), iy = Math.round(prev.rows * SHIFT_INSET);
+    const tmpl = prev.roi(new cv.Rect(ix, iy, prev.cols - 2 * ix, prev.rows - 2 * iy));
+    const res = new cv.Mat();
+    cv.matchTemplate(cur, tmpl, res, cv.TM_CCOEFF_NORMED);
+    const mm = cv.minMaxLoc(res);
+    // Sub-pixel peak from the neighbours, so the shift is good to ~2 px.
+    const R = res.data32F, W = res.cols, { x, y } = mm.maxLoc;
+    const sub = (a, b, c) => (a - c) / (2 * (a - 2 * b + c) || 1e9);
+    const fx = x > 0 && x < W - 1 ? sub(R[y * W + x - 1], R[y * W + x], R[y * W + x + 1]) : 0;
+    const fy = y > 0 && y < res.rows - 1 ? sub(R[(y - 1) * W + x], R[y * W + x], R[(y + 1) * W + x]) : 0;
+    tmpl.delete(); res.delete();
+    if (mm.maxVal < 0.4) return null;
+    return [(x + fx - ix) / k, (y + fy - iy) / k];
+  }
+
+  function trackHud(gray, hud, shift) {
+    const quads = [], m = {};
+    for (const name of BOX_NAMES) {
+      const p = boxQuad(hud, name)[0].map(([x, y]) => [x + shift[0], y + shift[1]]);
+      const xs = p.map((q) => q[0]), ys = p.map((q) => q[1]);
+      const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
+      const mg = TRACK_MARGIN * Math.max(bw, bh);
+      const x0 = Math.max(0, Math.floor(Math.min(...xs) - mg)), y0 = Math.max(0, Math.floor(Math.min(...ys) - mg));
+      const x1 = Math.min(gray.cols, Math.ceil(Math.max(...xs) + mg)), y1 = Math.min(gray.rows, Math.ceil(Math.max(...ys) + mg));
+      if (x1 - x0 < 16 || y1 - y0 < 16) continue;
+      const s = Math.min(1, TRACK_PX / Math.max(bw, bh, 1));
+      const view = gray.roi(new cv.Rect(x0, y0, x1 - x0, y1 - y0));
+      const roi = new cv.Mat();
+      if (s < 1) cv.resize(view, roi, new cv.Size(Math.round((x1 - x0) * s), Math.round((y1 - y0) * s)), 0, 0, cv.INTER_AREA);
+      else view.copyTo(roi); // continuous, so .data is the window
+      view.delete();
+      const found = findQuads(roi, 60, 0.95).map((q) => q.map(([x, y]) => [x / s + x0, y / s + y0]));
+      roi.delete();
+      const tol = Math.max(3, 0.35 * minSide(p));
+      let best = null;
+      for (const q of found) {
+        const err = Math.max(...q.map((c, k) => dist(c, p[k])));
+        if (err < tol && (!best || err < best[1])) best = [q, err];
+      }
+      if (best) { m[name] = [quads.length, best[1]]; quads.push(best[0]); }
+    }
+    if (Object.keys(m).length < 2) return null;
+    let H = refit(m, quads);
+    if (!H || !sane(H)) return null;
+    let mm = match(H, quads, new Set());
+    if (Object.keys(mm).length < 2) return null;
+    const H2 = refit(mm, quads);
+    if (H2 && sane(H2)) H = H2;
+    const out = finishHud(H, mm, quads);
+    if (out.rms > 0.06 * minSide(apply(H, rectCorners(BOXES.score)))) return null;
+    out.boardCanon = hud.boardCanon;
+    return out;
+  }
+
+  function trackHuds(gray, huds, shift) {
+    const out = [];
+    for (const h of huds) {
+      const t = trackHud(gray, h, shift);
+      if (!t) return null;
+      out.push(t);
+    }
+    sharePerspective(out);
+    for (const h of out) {
+      // Without a lower box the frame bottom came from refineBottom at the
+      // last full detect; carry it over in canonical units.
+      if (h.boardCanon && !Object.keys(h.boxes).some((n) => BOTTOM.includes(n))) h.board = apply(h.H, h.boardCanon);
+    }
+    return out;
   }
 
   // ---------- bottom refinement (see refine.py) ----------
@@ -571,7 +659,9 @@
   // ---------- digits (see read.py) ----------
   // align: optional {dy, dx, ps, b} from an earlier read of the same field,
   // in warped pixels; then only a small neighbourhood is searched.
-  function readField(gray, hud, key, align = null, search = 3) {
+  // coarse: a full search on a 2 px grid then ±1 px around the best, about
+  // 3x faster than the exhaustive one.
+  function readField(gray, hud, key, align = null, search = 3, coarse = false) {
     const f = FIELDS[key];
     const [quad, detected] = boxQuad(hud, f.box);
     const k = (8 * SPF) / f.pitch;
@@ -587,8 +677,8 @@
     const blurs = align ? [align.b] : BLURS.map((_, i) => i);
     const pss = align ? [align.ps] : [0.97, 1.0, 1.03, 1.06];
     const dys = [], dxs = [];
-    const r = align ? 2 : steps;
-    for (let d = -r; d <= r; d++) {
+    const r = align ? 1 : steps, step = !align && coarse ? 2 : 1;
+    for (let d = -r; d <= r; d += step) {
       if (!align || Math.abs(align.dy + d) <= steps) dys.push(align ? align.dy + d : d);
       if (!align || Math.abs(align.dx + d) <= steps) dxs.push(align ? align.dx + d : d);
     }
@@ -620,6 +710,7 @@
       return s;
     }
     let best = null;
+    const searchGrid = (dys, dxs) => {
     for (const dy of dys) {
       const y = yBase + dy;
       if (y < 0 || y + TILE > wh) continue;
@@ -646,6 +737,16 @@
           }
         }
       }
+    }
+    };
+    searchGrid(dys, dxs);
+    const near = (v) => [v - 1, v, v + 1].filter((u) => Math.abs(u) <= steps);
+    if (best && step > 1) searchGrid(near(best.dy), near(best.dx));
+    // Tracking: climb from the last alignment while the best keeps moving.
+    for (let i = 0; align && best && i < 4; i++) {
+      const was = best;
+      searchGrid(near(best.dy), near(best.dx));
+      if (best === was) break;
     }
     wm.delete();
     if (!best) return { value: null, digits: "", confidence: 0, detected, align: null };
@@ -695,8 +796,14 @@
     return thr;
   }
 
+  function histMedian(hist, n) {
+    // median() of the values a 256-bin histogram counts
+    const at = (k) => { let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > k) return v; } return 255; };
+    return n % 2 ? at((n - 1) / 2) : (at(n / 2 - 1) + at(n / 2)) / 2;
+  }
+
   function pct(vals, p) {
-    const s = vals.slice().sort((a, b) => a - b);
+    const s = Float64Array.from(vals).sort();
     const i = (p / 100) * (s.length - 1), lo = Math.floor(i), hi = Math.ceil(i);
     return s[lo] + (s[hi] - s[lo]) * (i - lo);
   }
@@ -807,26 +914,26 @@
     const [x0, y0, x1, y1] = NEXT_AREA.map((v) => Math.floor(v * s));
     const vw = x1 - x0, vh = y1 - y0;
     const v = new cv.Mat(vh, vw, cv.CV_8U);
-    const d = view.data, W = view.cols;
+    const d = view.data, W = view.cols, vd = v.data; // .data allocates a view per call
     let vmax = 0;
-    const all = [];
+    const hist = new Uint32Array(256);
     for (let y = 0; y < vh; y++)
       for (let x = 0; x < vw; x++) {
         const o = ((y + y0) * W + (x + x0)) * 4;
         const val = Math.max(d[o], d[o + 1], d[o + 2]);
-        v.data[y * vw + x] = val;
-        vmax = Math.max(vmax, val);
-        all.push(val);
+        vd[y * vw + x] = val;
+        if (val > vmax) vmax = val;
+        hist[val]++;
       }
     view.delete();
-    if (vmax - median(all) < 40) { v.delete(); return null; }
+    if (vmax - histMedian(hist, vw * vh) < 40) { v.delete(); return null; }
     const mask = new cv.Mat();
     cv.threshold(v, mask, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
     const kern = cv.Mat.ones(3, 3, cv.CV_8U);
     cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kern);
     kern.delete(); v.delete();
-    const xs = [], ys = [];
-    for (let y = 0; y < vh; y++) for (let x = 0; x < vw; x++) if (mask.data[y * vw + x]) { xs.push(x); ys.push(y); }
+    const md = mask.data, xs = [], ys = [];
+    for (let y = 0; y < vh; y++) for (let x = 0; x < vw; x++) if (md[y * vw + x]) { xs.push(x); ys.push(y); }
     if (xs.length < 20) { mask.delete(); return null; }
     const bx0 = pct(xs, 1), bx1 = pct(xs, 99) + 1, by0 = pct(ys, 1), by1 = pct(ys, 99) + 1;
     const bw = bx1 - bx0, bh = by1 - by0, a = bw / Math.max(bh, 1);
@@ -840,7 +947,7 @@
           const cy0 = Math.floor(by0 + (bh * (r + 0.3)) / 2), cy1 = Math.ceil(by0 + (bh * (r + 0.7)) / 2);
           const cx0 = Math.floor(bx0 + (bw * (c + 0.3)) / 3), cx1 = Math.ceil(bx0 + (bw * (c + 0.7)) / 3);
           let sum = 0, n = 0;
-          for (let y = cy0; y < cy1; y++) for (let x = cx0; x < cx1; x++) { sum += mask.data[y * vw + x]; n++; }
+          for (let y = cy0; y < cy1; y++) for (let x = cx0; x < cx1; x++) { sum += md[y * vw + x]; n++; }
           pat += n && sum / n > 127 ? "#" : ".";
         }
       out = NEXT_PATTERNS[pat] || null;
@@ -872,6 +979,7 @@
         const [b, sc] = refineBottom(gray, boardCorners(h));
         h.board = b;
         h.frameScore = sc;
+        h.boardCanon = apply(inv3(h.H), b);
       }
     }
     return huds;
@@ -881,13 +989,20 @@
 
   // opts.aligns: per player, per field alignments from a previous call, to
   // read in tracking mode. opts.retry: if a tracked read is unsure, redo it
-  // with a full search (slow; the app allows it now and then).
+  // with a full search (slow; the app allows it now and then); "one" redoes
+  // only the least sure field. opts.coarse: coarse-to-fine full searches.
   // Returns {players, huds, aligns}.
   function analyze(rgba, opts = {}) {
     const gray = new cv.Mat();
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
     const huds = opts.huds || detect(rgba, gray, opts.maxSide || 1920);
-    const players = [], aligns = [];
+    const r = readAll(rgba, gray, huds, opts);
+    gray.delete();
+    return r;
+  }
+
+  function readAll(rgba, gray, huds, opts) {
+    const players = [], aligns = [], unsure = [];
     huds.forEach((hud, i) => {
       const prev = (opts.aligns && opts.aligns[i]) || {};
       const p = {
@@ -897,16 +1012,16 @@
       };
       const al = {};
       for (const key of ["score", "lines", "level"]) {
-        let r = readField(gray, hud, key, prev[key] || null);
+        let r = readField(gray, hud, key, prev[key] || null, 3, opts.coarse);
         // A tracked read that loses confidence gets a full search.
-        if (prev[key] && opts.retry && r.confidence < CONFIDENT[key]) {
-          const full = readField(gray, hud, key, null);
-          if (full.confidence > r.confidence) r = full;
+        if (prev[key] && r.confidence < CONFIDENT[key]) {
+          if (opts.retry === "one") unsure.push([r.confidence / CONFIDENT[key], hud, p, al, key]);
+          else if (opts.retry) {
+            const full = readField(gray, hud, key, null, 3, opts.coarse);
+            if (full.confidence > r.confidence) r = full;
+          }
         }
-        p[key] = r.value;
-        p[key + "_confidence"] = r.confidence;
-        p[key + "_ok"] = r.confidence >= CONFIDENT[key];
-        al[key] = r.align;
+        setField(p, al, key, r);
       }
       aligns.push(al);
       p.next = readNext(rgba, boxQuad(hud, "next")[0]);
@@ -921,7 +1036,11 @@
       }
       players.push(p);
     });
-    gray.delete();
+    if (unsure.length) {
+      const [, hud, p, al, key] = unsure.reduce((a, b) => (b[0] < a[0] ? b : a));
+      const full = readField(gray, hud, key, null, 3, opts.coarse);
+      if (full.confidence > p[key + "_confidence"]) setField(p, al, key, full);
+    }
     return {
       width: rgba.cols,
       height: rgba.rows,
@@ -934,5 +1053,49 @@
     };
   }
 
-  return { analyze, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
+  function setField(p, al, key, r) {
+    p[key] = r.value;
+    p[key + "_confidence"] = r.confidence;
+    p[key + "_ok"] = r.confidence >= CONFIDENT[key];
+    al[key] = r.align;
+  }
+
+  // Per-stream state for video: boxes are tracked frame to frame and the full
+  // detect runs every cfg.detectEvery seconds or when tracking loses a box.
+  // step(rgba, {t, retry, cells}) returns what analyze() does, plus
+  // mode: "detect" or "track".
+  function session(cfg = {}) {
+    const detectEvery = cfg.detectEvery ?? 2, maxSide = cfg.maxSide ?? 1280;
+    let huds = [], aligns = null, lastDetect = -Infinity, prev = null;
+    return {
+      step(rgba, o = {}) {
+        const t = o.t ?? 0;
+        const gray = new cv.Mat();
+        cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+        const [small, k] = shrink(gray);
+        let next = null, mode = "track";
+        if (huds.length && prev && prev.cols === small.cols && prev.rows === small.rows && t >= lastDetect && t - lastDetect < detectEvery) {
+          const shift = frameShift(prev, small, k);
+          if (shift) next = trackHuds(gray, huds, shift);
+        }
+        if (prev) prev.delete();
+        prev = small;
+        if (!next) {
+          next = detect(rgba, gray, maxSide);
+          mode = "detect";
+          lastDetect = t;
+          if (next.length !== huds.length) aligns = null;
+        }
+        huds = next;
+        const r = readAll(rgba, gray, huds, { aligns, retry: o.retry ? "one" : false, coarse: true, cells: o.cells });
+        gray.delete();
+        aligns = huds.length ? r.aligns : null;
+        r.mode = mode;
+        return r;
+      },
+      reset() { huds = []; aligns = null; lastDetect = -Infinity; if (prev) prev.delete(); prev = null; },
+    };
+  }
+
+  return { analyze, session, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
 });

@@ -5,14 +5,17 @@ const $ = (id) => document.getElementById(id);
 const view = $("view"), ctx = view.getContext("2d");
 const video = $("video");
 const CAPTURE_MAX = 1920; // longest side of frames sent to the worker
-const DETECT_MAX = 1280; // the worker finds boxes at this size
+const IN_FLIGHT = 2; // frames queued at the worker, so it never waits for the next
 const RETRY_EVERY = 1.0; // seconds between full digit searches when unsure
+// Hand frames over as ImageBitmaps where the worker can read them itself;
+// otherwise read the pixels here.
+const BITMAPS = typeof createImageBitmap === "function" && typeof OffscreenCanvas === "function";
 const HOLD = 3; // a value must be read this many frames running to count
 const GAIN_WINDOW = 2, EARLY = 0.5; // seconds; see Track
 
 const worker = new Worker("worker.js");
-let ready = false, busy = false, source = null, stream = null, nextId = 1;
-let aligns = null, lastRetry = 0, frames = 0, fpsT = performance.now(), fpsN = 0;
+let ready = false, inFlight = 0, source = null, stream = null, nextId = 1, firstId = 1, still = null;
+let lastRetry = 0, frames = 0, fpsT = performance.now(), fpsN = 0, fpsMs = 0;
 let tracks = [], recording = null, lastRecording = null, wakeLock = null;
 const grab = document.createElement("canvas");
 const gctx = grab.getContext("2d", { willReadFrequently: true });
@@ -90,23 +93,48 @@ worker.onmessage = (e) => {
     $("camera").disabled = false;
     return;
   }
-  busy = false;
+  inFlight = Math.max(0, inFlight - 1);
+  const pic = pictures.get(m.id);
+  pictures.delete(m.id);
+  if (m.id < firstId) { if (pic && pic.close) pic.close(); return; } // from before the last reset
+  if (pic) { if (shown && shown.close) shown.close(); shown = pic; }
   if (m.error) { $("status").textContent = "Error: " + m.error; return; }
   onResult(m.result, m.ms, m.t);
 };
 worker.onerror = (e) => ($("status").textContent = "Worker failed: " + e.message);
 
-function send(t) {
-  const w = grab.width, h = grab.height;
-  const data = gctx.getImageData(0, 0, w, h);
+function frameSize(w, h) {
+  const s = Math.min(1, CAPTURE_MAX / Math.max(w, h));
+  return [Math.round(w * s), Math.round(h * s)];
+}
+
+// A frame of the live video: t in seconds (video time, or wall clock).
+async function sendFrame(t) {
+  const [w, h] = frameSize(video.videoWidth, video.videoHeight);
   const now = performance.now() / 1000;
   const retry = now - lastRetry > RETRY_EVERY;
   if (retry) lastRetry = now;
-  busy = true;
-  shown = { canvas: copyCanvas(grab), t };
-  worker.postMessage({ id: nextId++, width: w, height: h, buffer: data.data.buffer, opts: { maxSide: DETECT_MAX, aligns, retry } }, [data.data.buffer]);
+  inFlight++;
+  const msg = { id: nextId++, t, retry, width: w, height: h };
+  try {
+    if (BITMAPS) {
+      const pic = await createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: "medium" });
+      msg.bitmap = await createImageBitmap(pic);
+      pictures.set(msg.id, pic);
+      worker.postMessage(msg, [msg.bitmap]);
+    } else {
+      msg.buffer = grabPixels(video, w, h);
+      pictures.set(msg.id, copyCanvas(grab));
+      worker.postMessage(msg, [msg.buffer]);
+    }
+  } catch (e) {
+    inFlight--;
+  }
 }
 
+// The picture each result was read from, so the overlay matches it exactly
+// (the live video runs a frame or two ahead of the analysis).
+const pictures = new Map();
 let shown = null;
 function copyCanvas(c) {
   const k = document.createElement("canvas");
@@ -115,32 +143,41 @@ function copyCanvas(c) {
   return k;
 }
 
-function capture(el, w, h) {
-  const s = Math.min(1, CAPTURE_MAX / Math.max(w, h));
-  grab.width = Math.round(w * s); grab.height = Math.round(h * s);
-  gctx.drawImage(el, 0, 0, grab.width, grab.height);
+function grabPixels(el, w, h) {
+  grab.width = w; grab.height = h;
+  gctx.drawImage(el, 0, 0, w, h);
+  return gctx.getImageData(0, 0, w, h).data.buffer;
 }
+
+// Only send each video frame once, where the browser says when there's a new one.
+const RVFC = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
+let fresh = !RVFC;
+function onVideoFrame() { fresh = true; video.requestVideoFrameCallback(onVideoFrame); }
+if (RVFC) video.requestVideoFrameCallback(onVideoFrame);
 
 function tick() {
   if (source === "camera" || source === "video") {
-    if (ready && !busy && video.readyState >= 2 && video.videoWidth) {
-      capture(video, video.videoWidth, video.videoHeight);
-      send(source === "video" ? video.currentTime : performance.now() / 1000);
+    if (ready && fresh && inFlight < IN_FLIGHT && video.readyState >= 2 && video.videoWidth && !video.ended) {
+      fresh = !RVFC;
+      sendFrame(source === "video" ? video.currentTime : performance.now() / 1000);
     }
-    if (source === "video" && video.ended && !busy) stopSource();
+    if (source === "video" && video.ended && !inFlight) stopSource();
   }
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);
 
 // ---------- results ----------
-function onResult(r, ms, _) {
-  frames++; fpsN++;
+function onResult(r, ms, t) {
+  frames++; fpsN++; fpsMs += ms;
   const now = performance.now();
-  if (now - fpsT > 1000) { $("fps").textContent = `${(fpsN * 1000 / (now - fpsT)).toFixed(1)} frames/s, ${ms} ms each`; fpsT = now; fpsN = 0; }
-  aligns = r.players.length ? r.aligns : null;
+  if (now - fpsT > 1000) {
+    $("fps").textContent = `${(fpsN * 1000 / (now - fpsT)).toFixed(1)} frames/s, ${Math.round(fpsMs / fpsN)} ms each`;
+    fpsT = now; fpsN = 0; fpsMs = 0;
+  }
+  if (source !== "image" && source !== "camera" && source !== "video") return; // stopped meanwhile
   draw(r);
-  const t = shown ? shown.t : 0;
+  t = t || 0;
   while (tracks.length < r.players.length) tracks.push(new Track());
   let changed = false;
   r.players.forEach((p, i) => {
@@ -160,11 +197,10 @@ function onResult(r, ms, _) {
 
 
 function draw(r) {
-  const src = shown && shown.canvas;
-  if (!src) return;
-  view.width = src.width; view.height = src.height;
-  ctx.drawImage(src, 0, 0);
-  const lw = Math.max(2, src.width / 600);
+  if (view.width !== r.width || view.height !== r.height) { view.width = r.width; view.height = r.height; }
+  const pic = source === "image" ? still : shown;
+  if (pic) ctx.drawImage(pic, 0, 0, r.width, r.height);
+  const lw = Math.max(2, r.width / 600);
   r.huds.forEach((h, i) => {
     for (const [name, [q, seen]] of Object.entries(h.boxes)) {
       poly(q, seen ? "#3ddc84" : "#ffa000", lw);
@@ -249,7 +285,7 @@ function stopSource() {
   $("record").disabled = true;
 }
 
-function resetTracking() { tracks = []; aligns = null; lastRetry = 0; }
+function resetTracking() { tracks = []; lastRetry = 0; firstId = nextId; worker.postMessage({ reset: true }); }
 
 $("camera").onclick = () => (source === "camera" ? stopSource() : startCamera());
 
@@ -270,10 +306,13 @@ $("file").onchange = async (e) => {
     const img = new Image();
     img.onload = () => {
       source = "image";
-      capture(img, img.naturalWidth, img.naturalHeight);
-      lastRetry = 0;
-      aligns = null;
-      send(0);
+      const [w, h] = frameSize(img.naturalWidth, img.naturalHeight);
+      const buffer = grabPixels(img, w, h);
+      still = document.createElement("canvas");
+      still.width = w; still.height = h;
+      still.getContext("2d").drawImage(grab, 0, 0);
+      inFlight++;
+      worker.postMessage({ id: nextId++, t: 0, still: true, width: w, height: h, buffer }, [buffer]);
       URL.revokeObjectURL(img.src);
     };
     img.src = URL.createObjectURL(f);

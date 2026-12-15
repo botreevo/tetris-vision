@@ -31,7 +31,7 @@ Video adds a timeline (one JSON line per sample) and a summary: clears by type (
 
 An entry is written whenever a settled value changes: score, lines, level, NEXT or the locked board. A value settles after it reads the same 3 frames running, and only confident digit reads count. `piece` is the falling piece in that frame, which is not smoothed. Times are seconds from the start of the recording, taken from when a change first appeared on screen. `score_gain` is `null` when no score change was seen within 2 seconds of the clear.
 
-`web/vision.js` is a line-for-line port of the Python package onto [OpenCV.js](https://docs.opencv.org/) (vendored in `web/vendor`), run in a Web Worker. After the first full read it tracks each digit field's alignment, so a frame costs about 100 ms on a laptop. `web/test/parity.cjs` checks it against the Python results, and it currently agrees on every field. `web/test/browser.cjs` drives the page in headless Chromium with a fake camera.
+`web/vision.js` is a line-for-line port of the Python package onto [OpenCV.js](https://docs.opencv.org/) (vendored in `web/vendor`), run in a Web Worker. For a live stream it tracks instead of re-detecting: each box is re-found in a small window around where it was (after estimating the frame's shake from a 1/8-scale copy), each digit field keeps its alignment, and the full detect runs only every 2 s or when a box is lost. A frame costs about 35–45 ms, around 20–25 frames/s in headless Chromium on a 4-core machine. `web/test/bench.cjs` replays raw frames through the same loop and times it. `web/test/parity.cjs` checks it against the Python results, and it currently agrees on every field. `web/test/browser.cjs` drives the page in headless Chromium with a fake camera.
 
 ## Use (Python)
 
