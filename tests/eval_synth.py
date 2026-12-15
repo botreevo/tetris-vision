@@ -56,6 +56,8 @@ def evaluate(shot: Shot, frame: np.ndarray) -> dict:
                 "lines": p["lines"] == truth["lines"],
                 "level": p["level"] == truth["level"],
                 "cells": cells_ok / 200,
+                "next": p["next"] == truth["next"],
+                "piece": p["piece"] == truth["piece"],
                 "read": (p["score"], p["lines"], p["level"]),
                 "conf": (p["score_confidence"], p["lines_confidence"], p["level_confidence"]),
             }
@@ -102,6 +104,8 @@ def main() -> None:
         print(f"  corner error:     median {np.median(errs):.3f} cells, 95th pct {np.percentile(errs, 95):.3f}, max {errs.max():.3f}")
         for k in ("score", "lines", "level"):
             print(f"  {k:6s} correct:   {sum(p[k] for p in found)}/{n}")
+        print(f"  next correct:     {sum(p['next'] for p in found)}/{n}")
+        print(f"  piece correct:    {sum(p['piece'] for p in found)}/{n}")
         print(f"  cells correct:    {np.mean([p['cells'] for p in found]) * 100:.2f}%")
         print("  by resolution (photo px per 720p frame px; a font pixel is 1.25 frame px):")
         for lo, hi in ((0, 0.9), (0.9, 1.2), (1.2, 1.6), (1.6, 9)):

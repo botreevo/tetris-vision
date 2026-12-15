@@ -5,7 +5,8 @@ Reads the game state from photos, screenshots and videos of **Tetris Effect: Con
 - the four corners of the 10x20 playfield (top-left, top-right, bottom-right, bottom-left, in image pixels),
 - score, lines and speed level, each with a confidence and an `_ok` flag,
 - a rectified image of the playfield, for a downstream model to encode the board,
-- a provisional 10x20 occupancy grid (`#` filled, `.` empty; the falling piece counts as filled).
+- a 10x20 occupancy grid (`#` filled, `.` empty), split into the locked `board` and the falling `piece` (type and cells),
+- the piece in the NEXT box.
 
 Video adds a timeline (one JSON line per sample) and a summary: clears by type (single to tetris), tetris rate, and the score gained by each clear.
 
@@ -29,7 +30,10 @@ Image output, one entry per player, left to right:
   "score": 15636, "score_confidence": 0.027, "score_ok": true,
   "lines": 4, "lines_confidence": 0.178, "lines_ok": true,
   "level": 12, "level_confidence": 0.168, "level_ok": true,
-  "cells": ["..........", "...", "#########."]
+  "next": "O",
+  "cells": ["..........", "...", "#########."],
+  "board": ["..........", "...", "#########."],
+  "piece": {"type": "I", "cells": [[4, 9], [5, 9], [6, 9], [7, 9]]}
 }
 ```
 
@@ -81,7 +85,7 @@ Run it (after `sh tests/fetch_fixtures.sh`): `python tests/eval_synth.py --n 60 
 
   More captures are the next step.
 - **3 vs 8 and 0 vs 8** are the usual misreads when blurry. Check `score_ok`; in video, a value only changes after it holds for 3 samples.
-- **Occupancy** is brightness-only and counts the falling piece. It is a stand-in for the downstream board model.
+- **Occupancy** is brightness-only, so it is a stand-in for the downstream board model. The falling piece is split off as the topmost unsupported tetromino. A piece touching the stack from the side merges into it and stays in `board`.
 - **Score gain per clear** assumes score and lines settle in the same samples.
 
 Not affiliated with the makers of Tetris Effect: Connected. Tetris is a trademark of The Tetris Company.
