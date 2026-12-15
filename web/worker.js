@@ -4,6 +4,8 @@
  *       still: a photo, analysed from scratch; otherwise a frame of a stream,
  *       tracked from the previous one (see TetrisVision.session). A frame may
  *       be a crop: offset is its top-left in the full frame of size `size`.
+ *   {id, bitmap, detect: true}  just find the HUDs (for the second worker)
+ *   {adopt: huds}  HUDs the second worker found, for the session
  *   {reset: true}  forget the stream (new camera or file)
  * Out: {type: "ready"} once OpenCV has loaded, then {id, result, ms, t} per frame.
  */
@@ -27,11 +29,14 @@ function pixels(msg) {
 
 function handle(msg) {
   if (msg.reset) { session.reset(); return; }
+  if (msg.adopt) { session.adopt(msg.adopt); return; }
   const t0 = performance.now();
   const img = cv.matFromImageData(pixels(msg));
   let result, error;
   try {
-    result = msg.still
+    result = msg.detect
+      ? tv.detectFrame(img, DETECT_MAX)
+      : msg.still
       ? tv.analyze(img, { maxSide: DETECT_MAX })
       : session.step(img, { t: msg.t, retry: msg.retry, offset: msg.offset, size: msg.size });
   } catch (e) {
@@ -45,7 +50,10 @@ function handle(msg) {
 function start(mod) {
   self.cv = mod;
   tv = TetrisVision(mod);
-  session = tv.session({ maxSide: DETECT_MAX });
+  // The page runs the periodic whole-frame detect in a second worker and
+  // hands this one the results (adopt); this one detects only when it has
+  // no boards or loses one.
+  session = tv.session({ maxSide: DETECT_MAX, detectEvery: Infinity });
   postMessage({ type: "ready" });
   pending.splice(0).forEach(handle);
 }

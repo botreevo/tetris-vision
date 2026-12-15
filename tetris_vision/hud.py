@@ -134,9 +134,49 @@ def fit_huds(quads: list[np.ndarray], min_boxes: int = 2, max_players: int = 4) 
         rms = float(np.sqrt(np.mean(np.sum((proj - dst) ** 2, axis=1))))
         huds.append(Hud(H=H, boxes={n: quads[i] for n, (i, _) in m.items()}, rms=rms))
         used |= {i for i, _ in m.values()}
+    huds = _merge_overlapping(huds)
     huds.sort(key=lambda h: float(h.board_corners()[:, 0].mean()))
     _share_perspective(huds)
     return huds
+
+
+def _merge_overlapping(huds: list[Hud]) -> list[Hud]:
+    """Join HUDs that are one player's, fitted from different boxes.
+
+    With small or blurry boxes the first fit can match only some of a
+    player's boxes (say lines and score), and a later round fits the rest
+    (level, next, time) as a second player in the same place. Two boards
+    can't overlap, so pool their boxes and fit once.
+    """
+    out: list[Hud] = []
+    for h in huds:
+        c = h.board_corners().mean(axis=0)
+        for i, o in enumerate(out):
+            oc = o.board_corners().mean(axis=0)
+            inside = cv2.pointPolygonTest(o.board_corners().astype(np.float32), (float(c[0]), float(c[1])), False) >= 0
+            inside |= cv2.pointPolygonTest(h.board_corners().astype(np.float32), (float(oc[0]), float(oc[1])), False) >= 0
+            if inside:
+                merged = _fit_boxes({**h.boxes, **o.boxes})
+                if merged is not None:
+                    out[i] = merged
+                break
+        else:
+            out.append(h)
+    return out
+
+
+def _fit_boxes(boxes: dict[str, np.ndarray]) -> Hud | None:
+    names = list(boxes)
+    quads = [boxes[n] for n in names]
+    m = {n: (i, 0.0) for i, n in enumerate(names)}
+    H = _refit(m, quads)
+    if H is None or not _sane(H):
+        return None
+    src = np.concatenate([layout.rect_corners(layout.BOXES[n]) for n in names])
+    dst = np.concatenate(quads)
+    proj = cv2.perspectiveTransform(src.reshape(-1, 1, 2), H).reshape(-1, 2)
+    rms = float(np.sqrt(np.mean(np.sum((proj - dst) ** 2, axis=1))))
+    return Hud(H=H, boxes=dict(boxes), rms=rms)
 
 
 def _translate(d: np.ndarray) -> np.ndarray:

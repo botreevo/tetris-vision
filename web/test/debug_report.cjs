@@ -65,8 +65,20 @@ for (let p = 0; p < 4; p++) {
 console.log(`\n-- events (${log.events.length})`);
 for (const e of log.events) console.log(`  ${mins(e.t_session)} player ${e.player} ${e.type}${e.type === "clear" ? ` ${e.lines} -> ${e.total_lines} lines, score +${e.score_gain}, level ${e.level}` : ""}`);
 
-console.log(`\n-- notes (${log.notes.length})`);
-for (const n of log.notes) { const { t, kind, ...rest } = n; console.log(`  ${mins(t)} ${kind} ${Object.keys(rest).length ? JSON.stringify(rest) : ""}`); }
+const det = log.notes.filter((n) => n.kind === "detect");
+if (det.length) {
+  const found = {};
+  for (const n of det) found[n.found] = (found[n.found] || 0) + 1;
+  console.log(`\n-- background detects (${det.length}): ms ${stats(det.map((n) => n.ms))}; boards found ${Object.entries(found).map(([k, v]) => `${k}: ${v}`).join(", ")}`);
+}
+const bat = log.notes.filter((n) => n.kind === "battery");
+if (bat.length > 1) {
+  const a = bat[0], b = bat[bat.length - 1];
+  console.log(`battery ${Math.round(a.level * 100)}% -> ${Math.round(b.level * 100)}% over ${mins(b.t - a.t)}${b.charging ? " (charging)" : ""}`);
+}
+const other = log.notes.filter((n) => n.kind !== "detect" && n.kind !== "battery");
+console.log(`\n-- notes (${other.length})`);
+for (const n of other) { const { t, kind, ...rest } = n; console.log(`  ${mins(t)} ${kind} ${Object.keys(rest).length ? JSON.stringify(rest) : ""}`); }
 
 console.log(`\n-- snapshots (${log.snapshots.length})`);
 const reasons = {};

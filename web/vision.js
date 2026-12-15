@@ -437,9 +437,42 @@
       huds.push(finishHud(H, m, quads));
       for (const n of Object.keys(m)) used.add(m[n][0]);
     }
-    huds.sort((a, b) => mean2(boardCorners(a))[0] - mean2(boardCorners(b))[0]);
-    sharePerspective(huds);
-    return huds;
+    const merged = mergeOverlapping(huds);
+    merged.sort((a, b) => mean2(boardCorners(a))[0] - mean2(boardCorners(b))[0]);
+    sharePerspective(merged);
+    return merged;
+  }
+
+  // One player's HUD fitted twice from different boxes (lines and score in
+  // one round, the rest in another) shows up as two boards in one place.
+  // Boards can't overlap, so pool their boxes and fit once (see hud.py).
+  function mergeOverlapping(huds) {
+    const out = [];
+    for (const h of huds) {
+      const c = mean2(boardCorners(h));
+      const i = out.findIndex((o) => inQuad(boardCorners(o), c) || inQuad(boardCorners(h), mean2(boardCorners(o))));
+      if (i < 0) { out.push(h); continue; }
+      const merged = fitBoxes({ ...h.boxes, ...out[i].boxes });
+      if (merged) out[i] = merged;
+    }
+    return out;
+  }
+  function inQuad(q, p) {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = q[i], b = q[(i + 1) % 4];
+      const z = Math.sign((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]));
+      if (z && sign && z !== sign) return false;
+      if (z) sign = z;
+    }
+    return true;
+  }
+  function fitBoxes(boxes) {
+    const names = Object.keys(boxes), quads = names.map((n) => boxes[n]);
+    const m = Object.fromEntries(names.map((n, i) => [n, [i, 0]]));
+    const H = refit(m, quads);
+    if (!H || !sane(H)) return null;
+    return finishHud(H, m, quads);
   }
 
   function sharePerspective(huds) {
@@ -669,6 +702,7 @@
     out.board = h.board && mv(h.board);
     out.frameScore = h.frameScore;
     out.boardCanon = h.boardCanon;
+    out.missed = h.missed;
     return out;
   }
 
@@ -1321,6 +1355,31 @@
         r.timing = timing;
         return r;
       },
+      // HUDs from a detect run elsewhere (detectFrame, in another worker) on
+      // a recent whole frame: boards not tracked yet are added. A tracked
+      // board that two such detects in a row don't find is dropped.
+      adopt(found) {
+        const next = [], al = [];
+        huds.forEach((h, i) => {
+          const hit = found.some((f) => sameBoard(f, h));
+          h.missed = hit ? 0 : (h.missed || 0) + 1;
+          if (h.missed < 2) { next.push(h); al.push(aligns ? aligns[i] : null); }
+        });
+        let added = false;
+        for (const f of found) {
+          if (next.some((h) => sameBoard(f, h))) continue;
+          next.push(Object.assign(makeHud(f.H, f.boxes, f.rms), { board: f.board, frameScore: f.frameScore, boardCanon: f.boardCanon }));
+          al.push(null);
+          added = true;
+        }
+        if (added || next.length !== huds.length) {
+          const order = next.map((h, i) => i).sort((a, b) => mean2(boardCorners(next[a]))[0] - mean2(boardCorners(next[b]))[0]);
+          huds = order.map((i) => next[i]);
+          aligns = order.map((i) => al[i]);
+          lastRefind = -Infinity; // cut patches for the new ones
+        }
+        return huds.length;
+      },
       reset() {
         huds = []; aligns = null; want = null; prevK = 0;
         freePatches(patches); patches = null;
@@ -1329,6 +1388,21 @@
         lastDetect = lastRefind = -Infinity;
       },
     };
+  }
+
+  function sameBoard(a, b) {
+    const qa = boardCorners(a), qb = boardCorners(b);
+    return inQuad(qa, mean2(qb)) || inQuad(qb, mean2(qa));
+  }
+
+  // detect() on a whole frame, as plain data for another worker's
+  // session.adopt().
+  function detectFrame(rgba, maxSide = 1280) {
+    const gray = new cv.Mat();
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    const huds = detect(rgba, gray, maxSide);
+    gray.delete();
+    return huds.map((h) => ({ H: h.H, boxes: h.boxes, rms: h.rms, board: h.board, frameScore: h.frameScore, boardCanon: h.boardCanon }));
   }
 
   // The part of the frame worth sending: every HUD with room for shake.
@@ -1347,5 +1421,5 @@
     return [a, b, c - a, d - b];
   }
 
-  return { analyze, session, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
+  return { analyze, session, detectFrame, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
 });

@@ -14,6 +14,34 @@ const HOLD = 3; // a value must be read this many frames running to count
 const GAIN_WINDOW = 2, EARLY = 0.5; // seconds; see Track
 
 const worker = new Worker("worker.js");
+// A second worker finds HUDs in a whole frame now and then (a new player,
+// or to check the tracked ones), so that slow detect never holds up the
+// per-frame work. It hands what it finds to the first (adopt).
+const detector = new Worker("worker.js");
+const BG_DETECT_EVERY = 2; // seconds
+let detectorReady = false, detectorBusy = false, lastBgDetect = 0;
+detector.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === "ready") { detectorReady = true; return; }
+  detectorBusy = false;
+  if (m.id < firstId || !source || source === "image") return; // stale
+  if (m.result) worker.postMessage({ adopt: m.result });
+  if (DEBUG) DebugLog.note("detect", { ms: m.ms, found: m.result ? m.result.length : null, error: m.error });
+};
+
+function backgroundDetect(pic, r) {
+  const now = performance.now() / 1000;
+  if (!detectorReady || detectorBusy || !pic || !r.players.length || now - lastBgDetect < BG_DETECT_EVERY) return;
+  lastBgDetect = now;
+  detectorBusy = true;
+  const id = nextId++;
+  if (pic instanceof ImageBitmap) {
+    createImageBitmap(pic).then((b) => detector.postMessage({ id, detect: true, bitmap: b }, [b]), () => (detectorBusy = false));
+  } else {
+    const buffer = pic.getContext("2d").getImageData(0, 0, pic.width, pic.height).data.buffer;
+    detector.postMessage({ id, detect: true, buffer, width: pic.width, height: pic.height }, [buffer]);
+  }
+}
 let ready = false, inFlight = 0, source = null, stream = null, nextId = 1, firstId = 1, still = null;
 let lastRetry = 0, frames = 0, fpsT = performance.now(), fpsN = 0, fpsMs = 0;
 let tracks = [], recording = null, lastRecording = null, wakeLock = null;
@@ -106,6 +134,7 @@ worker.onmessage = (e) => {
     return;
   }
   if (DEBUG) { debugAdd(m); if (source !== "image") DebugLog.frame(m, pic, inFlight); }
+  if (source === "camera" || source === "video") backgroundDetect(pic, m.result);
   onResult(m.result, m.ms, m.t);
 };
 worker.onerror = (e) => {
