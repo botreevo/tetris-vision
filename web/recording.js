@@ -1,0 +1,263 @@
+/* tetris-vision recordings: the JSON document the app records, and a compact
+ * binary form of it (.tvr). Works in the page, in workers and in Node.
+ *
+ *   TVRecording.encode(doc) -> Uint8Array    JSON document -> binary
+ *   TVRecording.decode(bytes) -> doc         binary -> the same JSON document
+ *   TVRecording.read(bytes) -> doc           either form, by its first bytes
+ *
+ * The JSON document ("format": "tetris-vision/2"):
+ *   {format, started, source, frames,
+ *    entries: [{t, players: [{score, lines, level, next, board, piece, palette}]}],
+ *    events: [{t, type: "clear", lines, total_lines, level, score_gain, player}
+ *             | {t, type: "new_game", player}]}
+ * Times are seconds, to 0.01. board is 20 rows of 10: '.' empty, '1' white
+ * centre (T, O, I), '2' solid colour A (J, S), '3' solid colour B (L, Z),
+ * '#' filled, style unsure. palette maps those styles to the RGB the camera
+ * saw. Version 1 documents (board of '.' and '#', no palette) read the same.
+ *
+ * Binary layout. All numbers are unsigned LEB128 varints unless noted; "opt"
+ * is a varint of value + 1, 0 for null; "zz" is a zigzag varint.
+ *   "TVR" 0x02                    magic and version
+ *   started, source               strings: varint byte length + UTF-8
+ *   frames
+ *   entries: count, then each:
+ *     zz dt                       hundredths of a second since the last entry
+ *     player count, then each player, against that player's previous entry
+ *     (all fields null / empty board before the first):
+ *       mask (1 byte)             which fields follow: 1 score, 2 lines, 4 level,
+ *                                 8 next, 16 board, 32 piece, 64 palette
+ *       score    zz (opt score - opt previous)
+ *       lines    opt              level  opt
+ *       next     1 byte: index in " IOTSZJL"
+ *       board    n; n = 0: 100 bytes, two cells a byte (high nibble first);
+ *                n > 0: n - 1 changed cells, each varint (gap * 5 + cell), gap =
+ *                cells skipped since the last change. Cells: 0 '.', 1-3, 4 '#'.
+ *       piece    1 byte type index (0 none); if a piece, 4 bytes r * 10 + c
+ *       palette  1 byte mask (1 style 1, 2 style 2, 4 style 3), 3 bytes RGB each
+ *   events: count, then each:
+ *     zz dt (hundredths since the last event), type (0 clear, 1 new_game),
+ *     player; a clear adds lines, opt total_lines, opt level, opt score_gain.
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory();
+  else root.TVRecording = factory();
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+
+  const MAGIC = [0x54, 0x56, 0x52, 0x02]; // "TVR" 2
+  const FORMAT = "tetris-vision/2";
+  const PIECES = " IOTSZJL";
+  const CELLS = ".123#";
+  const STYLES = ["1", "2", "3"];
+  const EMPTY = Array(20).fill("..........");
+
+  class Writer {
+    constructor() { this.buf = new Uint8Array(1024); this.n = 0; }
+    byte(b) {
+      if (this.n === this.buf.length) { const nb = new Uint8Array(this.buf.length * 2); nb.set(this.buf); this.buf = nb; }
+      this.buf[this.n++] = b;
+    }
+    uint(v) {
+      if (!Number.isSafeInteger(v) || v < 0) throw new Error("bad number " + v);
+      while (v >= 0x80) { this.byte((v % 0x80) | 0x80); v = Math.floor(v / 0x80); }
+      this.byte(v);
+    }
+    zz(v) { this.uint(v >= 0 ? v * 2 : -v * 2 - 1); }
+    opt(v) { this.uint(v === null || v === undefined ? 0 : v + 1); }
+    str(s) { const b = new TextEncoder().encode(s || ""); this.uint(b.length); b.forEach((x) => this.byte(x)); }
+    bytes() { return this.buf.slice(0, this.n); }
+  }
+
+  class Reader {
+    constructor(bytes) { this.b = bytes; this.i = 0; }
+    byte() { if (this.i >= this.b.length) throw new Error("recording ends early"); return this.b[this.i++]; }
+    uint() {
+      let v = 0, m = 1, b;
+      do { b = this.byte(); v += (b & 0x7f) * m; m *= 0x80; } while (b & 0x80);
+      return v;
+    }
+    zz() { const v = this.uint(); return v % 2 ? -(v + 1) / 2 : v / 2; }
+    opt() { const v = this.uint(); return v === 0 ? null : v - 1; }
+    str() { const n = this.uint(); const s = new TextDecoder().decode(this.b.subarray(this.i, this.i + n)); this.i += n; return s; }
+  }
+
+  const cs = (t) => Math.round(t * 100); // seconds -> hundredths
+  const cellCode = (ch) => { const i = CELLS.indexOf(ch); if (i < 0) throw new Error("bad board cell " + ch); return i; };
+  const flat = (board) => (board || EMPTY).join("");
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const normPalette = (p) => {
+    const out = {};
+    for (const s of STYLES) if (p && p[s]) out[s] = p[s].map((v) => Math.max(0, Math.min(255, Math.round(v))));
+    return out;
+  };
+
+  function writeBoard(w, prev, now) {
+    const a = flat(prev), b = flat(now);
+    const changes = [];
+    for (let i = 0; i < 200; i++) if (a[i] !== b[i]) changes.push(i);
+    if (changes.length > 50) {
+      w.uint(0);
+      for (let i = 0; i < 200; i += 2) w.byte((cellCode(b[i]) << 4) | cellCode(b[i + 1]));
+      return;
+    }
+    w.uint(changes.length + 1);
+    let last = -1;
+    for (const i of changes) { w.uint((i - last - 1) * 5 + cellCode(b[i])); last = i; }
+  }
+
+  function readBoard(r, prev) {
+    const cells = [...flat(prev)];
+    const n = r.uint();
+    if (n === 0) {
+      for (let i = 0; i < 200; i += 2) { const b = r.byte(); cells[i] = CELLS[b >> 4]; cells[i + 1] = CELLS[b & 15]; }
+    } else {
+      let i = -1;
+      for (let k = 0; k < n - 1; k++) { const v = r.uint(); i += Math.floor(v / 5) + 1; cells[i] = CELLS[v % 5]; }
+    }
+    if (cells.some((c) => c === undefined)) throw new Error("bad board");
+    const rows = [];
+    for (let i = 0; i < 20; i++) rows.push(cells.slice(i * 10, i * 10 + 10).join(""));
+    return rows;
+  }
+
+  // A player state as the binary form keeps it (what decode gives back).
+  function normPlayer(p) {
+    return {
+      score: p.score ?? null, lines: p.lines ?? null, level: p.level ?? null, next: p.next ?? null,
+      board: p.board ? p.board.slice() : null,
+      piece: p.piece ? { type: p.piece.type, cells: p.piece.cells.map((c) => c.slice()) } : null,
+      palette: normPalette(p.palette),
+    };
+  }
+
+  function encode(doc) {
+    const w = new Writer();
+    MAGIC.forEach((b) => w.byte(b));
+    w.str(doc.started); w.str(doc.source); w.uint(doc.frames || 0);
+    const entries = doc.entries || [];
+    w.uint(entries.length);
+    let lastT = 0;
+    const prev = [];
+    for (const e of entries) {
+      w.zz(cs(e.t) - lastT); lastT = cs(e.t);
+      w.uint(e.players.length);
+      e.players.forEach((p0, i) => {
+        const p = normPlayer(p0);
+        const q = prev[i] || normPlayer({});
+        let mask = 0;
+        if (p.score !== q.score) mask |= 1;
+        if (p.lines !== q.lines) mask |= 2;
+        if (p.level !== q.level) mask |= 4;
+        if (p.next !== q.next) mask |= 8;
+        if (!same(p.board, q.board)) mask |= 16;
+        if (!same(p.piece, q.piece)) mask |= 32;
+        if (!same(p.palette, q.palette)) mask |= 64;
+        w.byte(mask);
+        if (mask & 1) w.zz((p.score === null ? 0 : p.score + 1) - (q.score === null ? 0 : q.score + 1));
+        if (mask & 2) w.opt(p.lines);
+        if (mask & 4) w.opt(p.level);
+        if (mask & 8) { const k = p.next === null ? 0 : PIECES.indexOf(p.next); if (k <= 0 && p.next !== null) throw new Error("bad piece " + p.next); w.byte(k); }
+        if (mask & 16) {
+          // A null board (no board read yet) is stored as empty.
+          writeBoard(w, q.board, p.board);
+        }
+        if (mask & 32) {
+          if (!p.piece) w.byte(0);
+          else {
+            const k = PIECES.indexOf(p.piece.type);
+            if (k <= 0 || p.piece.cells.length !== 4) throw new Error("bad piece");
+            w.byte(k);
+            p.piece.cells.forEach(([r, c]) => w.byte(r * 10 + c));
+          }
+        }
+        if (mask & 64) {
+          let m = 0;
+          STYLES.forEach((s, j) => p.palette[s] && (m |= 1 << j));
+          w.byte(m);
+          STYLES.forEach((s) => p.palette[s] && p.palette[s].forEach((v) => w.byte(v)));
+        }
+        if (p.board === null) p.board = EMPTY.slice();
+        prev[i] = p;
+      });
+    }
+    const events = doc.events || [];
+    w.uint(events.length);
+    lastT = 0;
+    for (const ev of events) {
+      w.zz(cs(ev.t) - lastT); lastT = cs(ev.t);
+      if (ev.type === "clear") {
+        w.uint(0); w.uint(ev.player || 0);
+        w.uint(ev.lines); w.opt(ev.total_lines); w.opt(ev.level); w.opt(ev.score_gain);
+      } else if (ev.type === "new_game") {
+        w.uint(1); w.uint(ev.player || 0);
+      } else throw new Error("unknown event " + ev.type);
+    }
+    return w.bytes();
+  }
+
+  function decode(bytes) {
+    const r = new Reader(bytes);
+    for (const b of MAGIC) if (r.byte() !== b) throw new Error("not a tetris-vision recording (or a newer version)");
+    const doc = { format: FORMAT, started: r.str(), source: r.str(), frames: r.uint(), entries: [], events: [] };
+    let t = 0;
+    const prev = [];
+    for (let n = r.uint(), k = 0; k < n; k++) {
+      t += r.zz();
+      const players = [];
+      for (let np = r.uint(), i = 0; i < np; i++) {
+        const q = prev[i] || normPlayer({ board: EMPTY });
+        const p = normPlayer(q);
+        const mask = r.byte();
+        if (mask & 1) { const v = r.zz() + (q.score === null ? 0 : q.score + 1); p.score = v === 0 ? null : v - 1; }
+        if (mask & 2) p.lines = r.opt();
+        if (mask & 4) p.level = r.opt();
+        if (mask & 8) { const c = r.byte(); p.next = c ? PIECES[c] : null; }
+        if (mask & 16) p.board = readBoard(r, q.board);
+        if (mask & 32) {
+          const c = r.byte();
+          p.piece = c ? { type: PIECES[c], cells: [0, 1, 2, 3].map(() => { const v = r.byte(); return [Math.floor(v / 10), v % 10]; }) } : null;
+        }
+        if (mask & 64) {
+          const m = r.byte();
+          p.palette = {};
+          STYLES.forEach((s, j) => { if (m & (1 << j)) p.palette[s] = [r.byte(), r.byte(), r.byte()]; });
+        }
+        prev[i] = p;
+        players.push(normPlayer(p));
+      }
+      doc.entries.push({ t: t / 100, players });
+    }
+    t = 0;
+    for (let n = r.uint(), k = 0; k < n; k++) {
+      t += r.zz();
+      const type = r.uint(), player = r.uint();
+      if (type === 0) {
+        const lines = r.uint(), total_lines = r.opt(), level = r.opt(), score_gain = r.opt();
+        doc.events.push({ t: t / 100, type: "clear", lines, total_lines, level, score_gain, player });
+      } else if (type === 1) doc.events.push({ t: t / 100, type: "new_game", player });
+      else throw new Error("unknown event type " + type);
+    }
+    return doc;
+  }
+
+  // The JSON document in the shape decode gives: what a round trip keeps.
+  function normalise(doc) {
+    const b = (p) => { const q = normPlayer(p); if (!q.board) q.board = EMPTY.slice(); return q; };
+    return {
+      format: FORMAT, started: doc.started || "", source: doc.source || "", frames: doc.frames || 0,
+      entries: (doc.entries || []).map((e) => ({ t: cs(e.t) / 100, players: e.players.map(b) })),
+      events: (doc.events || []).map((ev) => ev.type === "clear"
+        ? { t: cs(ev.t) / 100, type: "clear", lines: ev.lines, total_lines: ev.total_lines ?? null, level: ev.level ?? null, score_gain: ev.score_gain ?? null, player: ev.player || 0 }
+        : { t: cs(ev.t) / 100, type: ev.type, player: ev.player || 0 }),
+    };
+  }
+
+  function read(bytes) {
+    if (bytes.length >= 4 && MAGIC.every((b, i) => bytes[i] === b)) return decode(bytes);
+    const doc = JSON.parse(new TextDecoder().decode(bytes));
+    if (!doc || !Array.isArray(doc.entries) || !/^tetris-vision\/[12]$/.test(doc.format || "")) throw new Error("not a tetris-vision recording");
+    return normalise(doc);
+  }
+
+  return { encode, decode, read, normalise, FORMAT };
+});

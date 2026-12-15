@@ -64,6 +64,13 @@ class Stable {
   }
 }
 
+// Block styles: '1' white centre (T, O, I), '2' solid colour A (J, S),
+// '3' solid colour B (L, Z), '#' filled but unsure (see vision.js).
+const STYLE_OF = { T: "1", O: "1", I: "1", J: "2", S: "2", L: "3", Z: "3" };
+const VOTE_DECAY = 0.97; // per frame: old sightings of a cell fade
+const LOCK_VOTE = 20; // a piece seen locking settles its cells' style this firmly
+const PALETTE_RATE = 0.1;
+
 class Track {
   // A clear's score gain is the first score change that appeared on screen
   // within EARLY seconds before the lines changed (or any time after, up to
@@ -73,6 +80,9 @@ class Track {
     this.score = new Stable(); this.lines = new Stable(); this.level = new Stable();
     this.next = new Stable(); this.board = new Stable();
     this.piece = null; this.lastLines = null; this.scoreHist = []; this.pending = null;
+    this.votes = new Map(); // r * 10 + c -> [_, v1, v2, v3] for locked cells
+    this.lastPiece = null; this.lastBoard = null; this.clearSnap = null;
+    this.palette = {}; this.paletteLevel = null;
   }
   fill(ev) {
     const h = this.scoreHist;
@@ -80,6 +90,85 @@ class Track {
     if (i <= 0) return false;
     ev.score_gain = h[i][1] - h[i - 1][1];
     return true;
+  }
+  // Line clears: while full rows are on screen, keep a copy of the votes;
+  // once a frame shows the board with those rows gone and the rest dropped,
+  // move the copied votes down with their cells.
+  watchClears(t, board) {
+    const full = board.flatMap((row, r) => (row.includes(".") ? [] : [r]));
+    if (full.length) {
+      this.clearSnap = { t, full, board, votes: new Map([...this.votes].map(([k, v]) => [k, v.slice()])) };
+      return;
+    }
+    const snap = this.clearSnap;
+    if (!snap) return;
+    if (t - snap.t > 3) { this.clearSnap = null; return; }
+    const kept = snap.board.filter((_, r) => !snap.full.includes(r));
+    const want = [...Array(snap.full.length).fill(".........."), ...kept];
+    let diff = 0;
+    for (let r = 0; r < 20; r++) for (let c = 0; c < 10; c++) diff += (want[r][c] === "#") !== (board[r][c] === "#");
+    if (diff > 4) return;
+    const moved = new Map();
+    for (const [k, v] of snap.votes) {
+      const r = Math.floor(k / 10);
+      if (!snap.full.includes(r)) moved.set(k + 10 * snap.full.filter((f) => f > r).length, v);
+    }
+    this.votes = moved;
+    this.lastPiece = null;
+    this.clearSnap = null;
+  }
+  colours(t, p) {
+    if (!p.board || !p.styles) return;
+    this.watchClears(t, p.board);
+    for (const [k, v] of this.votes) v.forEach((x, i) => (v[i] = x * VOTE_DECAY));
+    // The piece last seen falling landed if its cells, dropped by 0-3 rows,
+    // have just become locked. (One resting on the stack already counts as
+    // locked, so it is usually seen last a row or more up.)
+    const lp = this.lastPiece, prev = this.lastBoard;
+    if (lp && prev) {
+      for (let d = 0; d <= 3; d++) {
+        const cells = lp.cells.map(([r, c]) => [r + d, c]);
+        if (cells.some(([r]) => r >= 20)) break;
+        if (cells.every(([r, c]) => p.board[r][c] === "#" && prev[r][c] !== "#")) {
+          for (const [r, c] of cells) {
+            const v = this.votes.get(r * 10 + c) || [0, 0, 0, 0];
+            v[+STYLE_OF[lp.type]] += LOCK_VOTE;
+            this.votes.set(r * 10 + c, v);
+          }
+          this.lastPiece = null;
+          break;
+        }
+      }
+    }
+    if (p.piece) this.lastPiece = p.piece;
+    this.lastBoard = p.board;
+    for (let r = 0; r < 20; r++)
+      for (let c = 0; c < 10; c++) {
+        const k = r * 10 + c;
+        if (p.board[r][c] !== "#") { this.votes.delete(k); continue; }
+        const s = p.styles[r][c];
+        const v = this.votes.get(k) || [0, 0, 0, 0];
+        if (s >= "1" && s <= "3") v[+s] += 1;
+        this.votes.set(k, v);
+      }
+    if (this.level.value !== null && this.level.value !== this.paletteLevel) { this.palette = {}; this.paletteLevel = this.level.value; }
+    for (const [s, rgb] of Object.entries(p.palette || {})) {
+      const old = this.palette[s];
+      this.palette[s] = old ? old.map((x, i) => x + (rgb[i] - x) * PALETTE_RATE) : rgb.slice();
+    }
+  }
+  // The settled board with each locked cell's style, '#' where unsure.
+  styledBoard() {
+    if (!this.board.value) return null;
+    return this.board.value.split("/").map((row, r) => [...row].map((ch, c) => {
+      if (ch !== "#") return ".";
+      const v = this.votes.get(r * 10 + c);
+      if (!v) return "#";
+      let best = 1;
+      for (let i = 2; i <= 3; i++) if (v[i] > v[best]) best = i;
+      const second = Math.max(...[1, 2, 3].filter((i) => i !== best).map((i) => v[i]));
+      return v[best] >= 2 && v[best] > 1.5 * second ? String(best) : "#";
+    }).join(""));
   }
   update(t, p) {
     let changed = false, event = null;
@@ -93,6 +182,7 @@ class Track {
     changed = this.level.update(p.level_ok ? p.level : null, t) || changed;
     changed = this.next.update(p.next, t) || changed;
     if (p.board) changed = this.board.update(p.board.join("/"), t) || changed;
+    this.colours(t, p);
     this.piece = p.piece || null;
     if (this.lines.update(p.lines_ok ? p.lines : null, t)) {
       changed = true;
@@ -107,9 +197,11 @@ class Track {
     return { changed, event };
   }
   state() {
+    const palette = {};
+    for (const [s, rgb] of Object.entries(this.palette)) palette[s] = rgb.map(Math.round);
     return {
       score: this.score.value, lines: this.lines.value, level: this.level.value, next: this.next.value,
-      board: this.board.value ? this.board.value.split("/") : null, piece: this.piece,
+      board: this.styledBoard(), piece: this.piece, palette,
     };
   }
 }
@@ -274,7 +366,8 @@ function poly(q, color, lw) {
 }
 
 const fmt = (v, ok) => (v === null || v === undefined ? "?" : ok ? String(v) : `${v}?`);
-const PIECE_COLOURS = { I: "#00bcd4", O: "#ffeb3b", T: "#9c27b0", S: "#4caf50", Z: "#f44336", J: "#3f51b5", L: "#ff9800" };
+// This frame's styles, without the falling piece (drawn on its own).
+const splitStyles = (p) => p.styles.map((row, r) => [...row].map((ch, c) => (p.board[r][c] === "#" ? ch : ".")).join(""));
 
 function renderPlayers(r) {
   const aside = $("players");
@@ -289,9 +382,9 @@ function renderPlayers(r) {
     }
     const st = tracks[i] ? tracks[i].state() : {};
     const c = el.querySelector("canvas").getContext("2d");
-    c.fillStyle = "#000"; c.fillRect(0, 0, 80, 160);
-    (p.board || []).forEach((row, y) => [...row].forEach((v, x) => { if (v === "#") { c.fillStyle = "#b0b0b0"; c.fillRect(x * 8, y * 8, 7, 7); } }));
-    if (p.piece) { c.fillStyle = PIECE_COLOURS[p.piece.type]; p.piece.cells.forEach(([y, x]) => c.fillRect(x * 8, y * 8, 7, 7)); }
+    // A photo shows this frame's styles; a stream, the smoothed ones.
+    const board = source === "image" || !st.board ? p.styles && splitStyles(p) : st.board;
+    BoardArt.draw(c, 0, 0, 8, board, source === "image" ? p.palette : st.palette, p.piece);
     const cls = (ok) => (ok ? "" : ' class="unsure"');
     el.querySelector("dl").innerHTML =
       `<dt>Player</dt><dd>${i + 1}</dd>` +
@@ -393,7 +486,7 @@ function stopRecording() {
   recording = null;
   $("record").textContent = "Record";
   $("record").classList.remove("on");
-  $("download").disabled = !lastRecording.entries.length;
+  $("download").disabled = $("replay-last").disabled = !lastRecording.entries.length;
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   updateRec();
 }
@@ -411,22 +504,41 @@ function updateRec() {
 
 $("record").onclick = () => (recording ? stopRecording() : startRecording());
 
-$("download").onclick = () => {
-  if (!lastRecording) return;
-  const { t0, ...rest } = lastRecording;
+// The recording as a document (see recording.js), times from its start.
+function recordingDoc(rec) {
+  const { t0, ...rest } = rec;
   const r2 = (t) => Math.round((t - t0) * 100) / 100;
-  const doc = {
-    format: "tetris-vision/1",
-    ...rest,
+  return {
+    format: TVRecording.FORMAT,
+    started: rest.started, source: rest.source, frames: rest.frames,
     entries: rest.entries.map((e) => ({ ...e, t: r2(e.t) })),
     events: rest.events.map((e) => ({ ...e, t: r2(e.t) })),
   };
-  const blob = new Blob([JSON.stringify(doc)], { type: "application/json" });
+}
+
+// Downloads the compact binary form; Replay converts it to JSON.
+$("download").onclick = () => {
+  if (!lastRecording) return;
+  const blob = new Blob([TVRecording.encode(recordingDoc(lastRecording))], { type: "application/octet-stream" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `tetris-${rest.started.replace(/[:.]/g, "-")}.json`;
+  a.download = `tetris-${lastRecording.started.replace(/[:.]/g, "-")}.tvr`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.read(TVRecording.encode(recordingDoc(lastRecording)))); };
+
+$("open-rec").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  try {
+    Replay.open(TVRecording.read(new Uint8Array(await f.arrayBuffer())), f.name);
+    $("status").textContent = `Opened ${f.name}.`;
+  } catch (err) {
+    $("status").textContent = `Couldn't open ${f.name}: ${err.message}`;
+  }
 };
 
 window.addEventListener("beforeunload", (e) => { if (recording && recording.entries.length) { e.preventDefault(); e.returnValue = ""; } });

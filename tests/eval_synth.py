@@ -49,6 +49,7 @@ def evaluate(shot: Shot, frame: np.ndarray) -> dict:
         p = best[1]
         err = float(np.max(np.linalg.norm(np.array(p["board_corners"]) - gt, axis=1)) / cell)
         cells_ok = sum(a == b for ra, rb in zip(p["cells"], truth["cells"]) for a, b in zip(ra, rb))
+        sty = [(a, b) for ra, rb in zip(p.get("styles") or p["cells"], truth["styles"]) for a, b in zip(ra, rb) if b != "."]
         out["players"].append(
             {
                 "corner_err_cells": err,
@@ -56,6 +57,8 @@ def evaluate(shot: Shot, frame: np.ndarray) -> dict:
                 "lines": p["lines"] == truth["lines"],
                 "level": p["level"] == truth["level"],
                 "cells": cells_ok / 200,
+                "styles_right": sum(a == b for a, b in sty) / len(sty),
+                "styles_wrong": sum(a in "123" and a != b for a, b in sty) / len(sty),
                 "next": p["next"] == truth["next"],
                 "piece": p["piece"] == truth["piece"],
                 "read": (p["score"], p["lines"], p["level"]),
@@ -107,6 +110,7 @@ def main() -> None:
         print(f"  next correct:     {sum(p['next'] for p in found)}/{n}")
         print(f"  piece correct:    {sum(p['piece'] for p in found)}/{n}")
         print(f"  cells correct:    {np.mean([p['cells'] for p in found]) * 100:.2f}%")
+        print(f"  styles right:     {np.mean([p['styles_right'] for p in found]) * 100:.1f}% of filled cells, wrong {np.mean([p['styles_wrong'] for p in found]) * 100:.1f}% (the rest unsure)")
         print("  by resolution (photo px per 720p frame px; a font pixel is 1.25 frame px):")
         for lo, hi in ((0, 0.9), (0.9, 1.2), (1.2, 1.6), (1.6, 9)):
             sel = [p for _, r in rows if lo <= r["mag"] < hi for p in r["players"]]

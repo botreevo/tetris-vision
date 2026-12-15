@@ -30,7 +30,7 @@ for name, img, gt in cases:
     rgba.tofile(os.path.join(out, name + ".rgba"))
     res = analyze(img)
     index.append({"name": name, "w": img.shape[1], "h": img.shape[0], "python": res, "truth_corners": gt,
-                  "truth": [{k: p[k] for k in ("score", "lines", "level", "next", "piece", "cells")} for p in VS_PLAYERS]})
+                  "truth": [{k: p[k] for k in ("score", "lines", "level", "next", "piece", "cells", "styles")} for p in VS_PLAYERS]})
 with open(os.path.join(out, "index.json"), "w") as f:
     json.dump(index, f)
 print(f"wrote {len(cases)} cases to {out}")

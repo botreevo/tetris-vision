@@ -25,3 +25,10 @@ footer a { color: var(--dim); margin-left: auto; }
 #rec.on { color: var(--rec); }
 video { display: none; }
 #debug { font: 12px/1.35 ui-monospace, monospace; color: var(--dim); background: var(--panel); border-radius: 6px; padding: 0.5em 0.8em; margin: 0.5em 0; white-space: pre; overflow-x: auto; }
+#replay { margin: 0 1em 1em; background: var(--panel); border-radius: 6px; padding: 0.6em; }
+#replay .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: center; margin-bottom: 0.6em; }
+#replay .bar input[type=range] { flex: 1 1 160px; }
+#rp-time { font-variant-numeric: tabular-nums; color: var(--dim); }
+#rp-view { max-width: 100%; image-rendering: pixelated; display: block; }
+#rp-info { color: var(--dim); margin: 0.4em 0 0; font-size: 0.9em; }
+select { background: var(--panel); color: var(--fg); border: 1px solid #333; border-radius: 6px; padding: 0.45em; font: inherit; }

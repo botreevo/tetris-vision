@@ -11,6 +11,7 @@ from .hud import BOTTOM, Hud, fit_huds
 from .quads import find_quads
 from .read import board_cells, read_field, rectify_board
 from .pieces import read_next, split_piece
+from .colours import cell_features, cell_styles, palette_colours
 from .refine import refine_bottom
 
 MAX_SIDE = 1920  # larger photos are downscaled for box detection
@@ -57,11 +58,15 @@ def analyze(image: np.ndarray, huds: list[Hud] | None = None, cells: bool = True
             p[f"{key}_ok"] = r.confidence >= CONFIDENT[key]
         p["next"] = read_next(image, hud.box_quad("next")[0])
         if cells:
-            rows, _ = board_cells(rectify_board(image, hud))
+            img = rectify_board(image, hud)
+            rows, _ = board_cells(img)
             board, piece = split_piece(rows)
+            feats = cell_features(img, rows)
             p["cells"] = rows  # everything filled, falling piece included
             p["board"] = board  # locked cells only
             p["piece"] = piece  # falling piece, or None
+            p["styles"] = cell_styles(feats, rows, piece)  # cells as 1/2/3, '#' unsure
+            p["palette"] = palette_colours(p["styles"], feats)  # style -> RGB
         players.append(p)
     return {"width": image.shape[1], "height": image.shape[0], "players": players}
 

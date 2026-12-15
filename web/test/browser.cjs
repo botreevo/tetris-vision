@@ -1,11 +1,15 @@
 // Drive the web app in headless Chromium with a fake camera.
 //   node web/test/browser.cjs URL CAMERA.mjpeg OUTDIR [seconds]
 // (URL ending in ?debug also prints the page's timing readout)
-// Starts the camera, records, stops, downloads the recording into OUTDIR and
-// takes screenshots. Exits non-zero if nothing was recorded.
+// Starts the camera, records, stops, downloads the recording (.tvr) into
+// OUTDIR, replays it, saves it as JSON from the replay view and opens both
+// files again, and takes screenshots. Exits non-zero if nothing was recorded
+// or the forms disagree.
 const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
+const assert = require("assert");
+const TVR = require("../recording.js");
 
 (async () => {
   const [url, cam, out, secs = "12"] = process.argv.slice(2);
@@ -26,9 +30,29 @@ const path = require("path");
   await page.screenshot({ path: path.join(out, "camera.png") });
   await page.click("#record");
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#download")]);
-  const file = path.join(out, "recording.json");
+  const file = path.join(out, "recording.tvr");
   await dl.saveAs(file);
-  const rec = JSON.parse(fs.readFileSync(file));
+  const rec = TVR.read(fs.readFileSync(file));
+  console.log(`binary recording ${fs.statSync(file).size} bytes, ${JSON.stringify(rec).length} as JSON`);
+  // Replay it, part way through.
+  await page.click("#replay-last");
+  await page.waitForSelector("#replay:not([hidden])");
+  if (rec.entries.length) await page.evaluate((t) => Replay.seek(t), rec.entries[Math.floor(rec.entries.length * 0.6)].t);
+  await (await page.$("#replay")).screenshot({ path: path.join(out, "replay.png") });
+  // The JSON the replay view saves is the same recording.
+  const [dlj] = await Promise.all([page.waitForEvent("download"), page.click("#rp-json")]);
+  const jfile = path.join(out, "recording.json");
+  await dlj.saveAs(jfile);
+  assert.deepStrictEqual(TVR.read(fs.readFileSync(jfile)), rec, "JSON from the replay view differs from the binary");
+  // Both files open again.
+  for (const f of [file, jfile]) {
+    await page.click("#rp-close");
+    await page.setInputFiles("#open-rec", f);
+    await page.waitForSelector("#replay:not([hidden])");
+    const n = await page.evaluate(() => Replay.doc.entries.length);
+    assert.strictEqual(n, rec.entries.length, "reopened " + f);
+  }
+  console.log("replay, JSON conversion and reopening ok");
   console.log(await page.textContent("#fps"));
   const dbg = await page.$("#debug"); // with ?debug in URL
   if (dbg) {

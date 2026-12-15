@@ -6,23 +6,29 @@ Reads the game state from photos, screenshots and videos of **Tetris Effect: Con
 - score, lines and speed level, each with a confidence and an `_ok` flag,
 - a rectified image of the playfield, for a downstream model to encode the board,
 - a 10x20 occupancy grid (`#` filled, `.` empty), split into the locked `board` and the falling `piece` (type and cells),
+- each filled cell's block style and the colours of those styles (see [Colours](#colours)),
 - the piece in the NEXT box.
 
 Video adds a timeline (one JSON line per sample) and a summary: clears by type (single to tetris), tetris rate, and the score gained by each clear.
 
 ## Web app
 
-**https://botreevo.github.io/tetris-vision/** runs the same detector in the browser, on your phone camera or on a photo or video file. Nothing is uploaded. Point the camera at the TV, press **Record**, and **Download recording** gives a JSON file of just the encoded state:
+**https://botreevo.github.io/tetris-vision/** runs the same detector in the browser, on your phone camera or on a photo or video file. Nothing is uploaded. Point the camera at the TV, press **Record**, and **Download recording** gives a small binary file (`.tvr`) of just the encoded state, about 25 times smaller than the same thing as JSON. **Replay** plays the last recording back with its colours, and **Open recording** opens a `.tvr` or `.json` file to replay it. The replay view converts either way (**Save as JSON**, **Save as binary**).
+
+As JSON:
 
 ```json
 {
-  "format": "tetris-vision/1",
+  "format": "tetris-vision/2",
   "started": "2026-12-15T05:50:00.000Z",
+  "source": "camera",
+  "frames": 448,
   "entries": [
     {"t": 1.75, "players": [
       {"score": 15636, "lines": 4, "level": 12, "next": "O",
-       "board": ["..........", "...", "#########."],
-       "piece": {"type": "I", "cells": [[4, 9], [5, 9], [6, 9], [7, 9]]}}
+       "board": ["..........", "...", "333211122."],
+       "piece": {"type": "I", "cells": [[4, 9], [5, 9], [6, 9], [7, 9]]},
+       "palette": {"1": [226, 215, 232], "2": [221, 44, 228], "3": [224, 202, 232]}}
     ]}
   ],
   "events": [{"t": 3.93, "type": "clear", "lines": 4, "total_lines": 8, "level": 12, "score_gain": 15704, "player": 1}]
@@ -31,7 +37,11 @@ Video adds a timeline (one JSON line per sample) and a summary: clears by type (
 
 An entry is written whenever a settled value changes: score, lines, level, NEXT or the locked board. A value settles after it reads the same 3 frames running, and only confident digit reads count. `piece` is the falling piece in that frame, which is not smoothed. Times are seconds from the start of the recording, taken from when a change first appeared on screen. `score_gain` is `null` when no score change was seen within 2 seconds of the clear.
 
-`web/vision.js` is a line-for-line port of the Python package onto [OpenCV.js](https://docs.opencv.org/) (vendored in `web/vendor`), run in a Web Worker. For a live stream (`TetrisVision.session`) it follows the HUDs instead of re-detecting them. Each box corner is matched against a small patch cut at the last re-find (after estimating the frame's shake from a 1/8-scale copy), and a homography through those corners moves that re-find's boxes. A re-find runs every second. A full detect runs every 2 s in a second worker, so it doesn't hold up the frames, and the tracking worker adopts any new board it finds. The tracking worker detects inline only before the first board is found, or when tracking fails. Each digit field is first read at last frame's alignment and only searched if that read is unsure, and the page sends the worker only the region around the HUDs. A frame costs about 15 ms in headless Chromium on a 4-core machine, so the 30 frames/s fake camera is the limit there. `web/test/bench.cjs` replays a video through the same loop, times each stage and checks the reads against known values. `web/test/parity.cjs` checks it against the Python results, and it currently agrees on every field. `web/test/browser.cjs` drives the page in headless Chromium with a fake camera.
+`board` cells are `.` empty or a block style: `1` white centre (T, O, I), `2` solid colour A (J, S), `3` solid colour B (L, Z), or `#` filled with the style unsure. `palette` is each style's colour as the camera saw it (style 1's is its white centre; its rim is colour A). Styles are smoothed per cell over frames, and a piece seen landing gives its cells their style from its type. Treat them as approximate: a wrong style never changes filled or empty. Version 1 recordings (`#` cells, no palette) still open.
+
+`web/recording.js` reads and writes both forms (`TVRecording.read`, `encode`, `decode`) and documents the binary layout. It runs in Node too: `node web/test/recording.cjs FILE` round-trips a recording and prints both sizes.
+
+`web/vision.js` is a line-for-line port of the Python package onto [OpenCV.js](https://docs.opencv.org/) (vendored in `web/vendor`), run in a Web Worker. For a live stream (`TetrisVision.session`) it follows the HUDs instead of re-detecting them. Each box corner is matched against a small patch cut at the last re-find (after estimating the frame's shake from a 1/8-scale copy), and a homography through those corners moves that re-find's boxes. A re-find runs every second. A full detect runs every 2 s in a second worker, so it doesn't hold up the frames, and the tracking worker adopts any new board it finds. The tracking worker detects inline only before the first board is found, or when tracking fails. Each digit field is first read at last frame's alignment and only searched if that read is unsure, and the page sends the worker only the region around the HUDs. A frame costs about 15 ms in headless Chromium on a 4-core machine, so the 30 frames/s fake camera is the limit there. `web/test/bench.cjs` replays a video through the same loop, times each stage and checks the reads against known values. `web/test/parity.cjs` checks it against the Python results, and it currently agrees on every field. `web/test/browser.cjs` drives the page in headless Chromium with a fake camera, then replays, converts and reopens the recording.
 
 ### Debug log
 
@@ -60,9 +70,13 @@ Image output, one entry per player, left to right:
   "next": "O",
   "cells": ["..........", "...", "#########."],
   "board": ["..........", "...", "#########."],
-  "piece": {"type": "I", "cells": [[4, 9], [5, 9], [6, 9], [7, 9]]}
+  "piece": {"type": "I", "cells": [[4, 9], [5, 9], [6, 9], [7, 9]]},
+  "styles": ["..........", "...", "333211122."],
+  "palette": {"1": [226, 215, 232], "2": [221, 44, 228], "3": [224, 202, 232]}
 }
 ```
+
+`styles` is `cells` with each filled cell's block style (see [Colours](#colours)), falling piece included.
 
 ## How it works
 
@@ -71,6 +85,28 @@ Image output, one entry per player, left to right:
 3. **Frame refinement** (`refine.py`). With no box below the board's middle, the bottom corners are rebuilt from the frame's inner strips, found by 1D template matching in a rectified view.
 4. **Digits** (`read.py`, `font.py`). Each field is rectified through its own box quad and matched against templates of the game's pixel font. The search covers position, pitch and blur, scoring the whole field at once. Confidence is the weakest digit's margin over its runner-up.
 5. **Cells**. The playfield is warped to 10x20 cells and each cell's centre brightness is thresholded. The threshold snaps to the widest gap in the values, because the well's glass sheen spreads out the empty cells.
+6. **Colours** (`colours.py`). See below.
+
+## Colours
+
+Classic mode draws every block in one of three styles, and the style depends only on the piece type:
+
+| style | look | pieces |
+|---|---|---|
+| `1` | white centre, colour-A rim | T, O, I |
+| `2` | solid colour A | J, S |
+| `3` | solid colour B | L, Z |
+
+Colours A and B change with the level. So rather than recording raw colours, each filled cell gets a style, and each board a palette of what the three styles looked like.
+
+- The falling piece's style comes from its shape.
+- Each locked cell is described by the mean colour of its centre and of its rim. The cells are clustered into up to three groups. Two groups merge when they are closer than their own spread, because exposure shrinks both together.
+- Style 1 is the group whose rim is clearly more colourful than its centre, and whose centre is clearly brighter than its rim. Colour A is the solid colour that, mixed with that white, best explains style 1's rim.
+- What that leaves open, the falling piece's colour may settle. A group that is still unclear, or too spread out to be one style, is `#`.
+
+The web app smooths the styles per cell over frames. A piece seen landing votes strongly for its cells' style, and the votes move down with the rows when lines clear.
+
+On the reference frame every cell's style is right. On simulated phone photos, 89.5% of filled cells get the right style and 3.4% a wrong one at mild angles, and 91.6% and 2.1% at hard angles (60 photos each; the rest are `#`). Most wrong ones are in over-exposed photos, where white and the pale colour B both clip to white. In the live fake-camera test, the recorded boards' 2,200 styled cells were all right, with 2 left unsure. On snapshots from a real phone session (level 2: magenta, cyan and white), boards with all three styles on screen come out right. A board showing only one solid colour gets `#` until a piece lands.
 
 ## Accuracy
 
@@ -112,6 +148,7 @@ Run it (after `sh tests/fetch_fixtures.sh`): `python tests/eval_synth.py --n 60 
 
   More captures are the next step.
 - **3 vs 8 and 0 vs 8** are the usual misreads when blurry. Check `score_ok`; in video, a value only changes after it holds for 3 samples.
+- **Colours** are checked on two levels' palettes only (12 and 2).
 - **Occupancy** is brightness-only, so it is a stand-in for the downstream board model. The falling piece is split off as the topmost unsupported tetromino. A piece touching the stack from the side merges into it and stays in `board`.
 - **Score gain per clear** assumes score and lines settle in the same samples.
 

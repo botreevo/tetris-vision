@@ -10,7 +10,7 @@ const cvp = require("../vendor/opencv.js");
   const tv = require("../vision.js")(cv);
   const index = JSON.parse(fs.readFileSync(path.join(dir, "index.json")));
   let bad = 0;
-  const tally = { found: 0, players: 0, score: 0, lines: 0, level: 0, next: 0, piece: 0, cells: 0, agreePy: 0, fields: 0 };
+  const tally = { found: 0, players: 0, score: 0, lines: 0, level: 0, next: 0, piece: 0, cells: 0, agreePy: 0, fields: 0, filled: 0, styleRight: 0, styleWrong: 0, styleAgree: 0 };
   for (const c of index) {
     const buf = fs.readFileSync(path.join(dir, c.name + ".rgba"));
     const img = cv.matFromArray(c.h, c.w, cv.CV_8UC4, buf);
@@ -35,6 +35,15 @@ const cvp = require("../vendor/opencv.js");
       }
       if (JSON.stringify(p.piece) === JSON.stringify(t.piece)) tally.piece++;
       tally.cells += p.cells.reduce((s, row, r) => s + [...row].filter((v, k) => v === t.cells[r][k]).length, 0) / 200;
+      // Block styles, over the cells that are filled in the truth.
+      t.styles.forEach((row, r) => [...row].forEach((v, k) => {
+        if (v === ".") return;
+        const js = p.styles[r][k];
+        tally.filled++;
+        if (js === v) tally.styleRight++;
+        else if ("123".includes(js)) tally.styleWrong++;
+        if (py && py.styles && py.styles[r][k] === js) tally.styleAgree++;
+      }));
       if (err > 0.35) bad++;
       line.push(`err ${err.toFixed(2)} js ${p.score}/${p.lines}/${p.level}/${p.next}/${p.piece && p.piece.type} py ${py && [py.score, py.lines, py.level, py.next, py.piece && py.piece.type].join("/")}`);
     });
@@ -42,5 +51,7 @@ const cvp = require("../vendor/opencv.js");
   }
   const n = tally.players;
   console.log(`\nfound ${tally.found}/${n}; right: score ${tally.score}, lines ${tally.lines}, level ${tally.level}, next ${tally.next}, piece ${tally.piece}; cells ${(100 * tally.cells / tally.found).toFixed(2)}%; agrees with Python on ${tally.agreePy}/${tally.fields} fields`);
+  const pc = (v) => (100 * v / tally.filled).toFixed(1) + "%";
+  console.log(`styles of filled cells: right ${pc(tally.styleRight)}, wrong ${pc(tally.styleWrong)}, same as Python ${pc(tally.styleAgree)}`);
   process.exit(bad ? 1 : 0);
 })();

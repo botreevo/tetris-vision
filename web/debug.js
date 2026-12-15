@@ -60,7 +60,7 @@ const DebugLog = (() => {
   // A short hash of the app's own files, to know which version ran.
   async function versionHash() {
     try {
-      const texts = await Promise.all(["app.js", "vision.js", "worker.js", "debug.js"].map((f) => fetch(f).then((r) => r.text())));
+      const texts = await Promise.all(["app.js", "vision.js", "worker.js", "debug.js", "recording.js", "replay.js"].map((f) => fetch(f).then((r) => r.text())));
       const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(texts.join("\0")));
       return [...new Uint8Array(buf)].slice(0, 6).map((b) => b.toString(16).padStart(2, "0")).join("");
     } catch (e) { return null; }

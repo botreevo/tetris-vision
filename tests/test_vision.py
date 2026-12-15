@@ -27,6 +27,7 @@ def test_clean_frame_reads_exactly():
         assert err < 2.5, err  # px; the right board sits 1-2 px off the layout (3D parallax)
         assert (p["score"], p["lines"], p["level"]) == (t["score"], t["lines"], t["level"])
         assert p["cells"] == t["cells"]
+        assert p["styles"] == t["styles"]
         assert p["next"] == t["next"] and p["piece"] == t["piece"]
         piece = {tuple(c) for c in t["piece"]["cells"]}
         assert all((v == "#") == (t["cells"][r][c] == "#" and (r, c) not in piece) for r, row in enumerate(p["board"]) for c, v in enumerate(row))
@@ -49,6 +50,7 @@ def test_simulated_phone_photo(shot):
         assert p is not None
         assert p["corner_err_cells"] < 0.3
         assert p["cells"] >= 0.99
+        assert p["styles_wrong"] <= 0.05
         assert p["lines"] and p["level"] and p["next"] and p["piece"]
 
 

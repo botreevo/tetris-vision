@@ -1053,6 +1053,178 @@
     return rows;
   }
 
+  // ---------- block styles (see colours.py) ----------
+  // Each filled cell is '1' white centre (T, O, I), '2' solid colour A
+  // (J, S), '3' solid colour B (L, Z) or '#' unsure.
+  const STYLE_OF = { T: "1", O: "1", I: "1", J: "2", S: "2", L: "3", Z: "3" };
+  const MERGE_FLOOR = 15, MERGE_SPREAD = 1.0, SPREAD_MAX = 30, PIECE_NEAR = 50;
+  const HOLLOW_CHROMA = 70, HOLLOW_SCORE = 15, MIX_MARGIN = 8, SOLID_FIT = 40;
+
+  // Per filled cell (key r * 10 + c): mean RGB of its centre (middle 6x6 of
+  // 16 px) and of its rim (the band 2-4 px in, without its corners), sampled
+  // like boardCellsAt.
+  function boardFeatures(rgba, corners, rows, px = 16) {
+    const w = GRID_W * px, h = GRID_H * px;
+    const Minv = inv3(homography(corners, [[0, 0], [w, 0], [w, h], [0, h]]));
+    const d = rgba.data, W = rgba.cols, H = rgba.rows;
+    const at = (x, y, c) => (x < 0 || y < 0 || x >= W || y >= H ? 0 : d[(y * W + x) * 4 + c]);
+    const s = px / 16, a = (v) => Math.round(v * s);
+    const add = (acc, x, y) => {
+      const z = Minv[2][0] * x + Minv[2][1] * y + Minv[2][2];
+      const sx = (Minv[0][0] * x + Minv[0][1] * y + Minv[0][2]) / z, sy = (Minv[1][0] * x + Minv[1][1] * y + Minv[1][2]) / z;
+      const x0 = Math.floor(sx), y0 = Math.floor(sy), fx = sx - x0, fy = sy - y0;
+      for (let ch = 0; ch < 3; ch++) {
+        const top = at(x0, y0, ch) * (1 - fx) + at(x0 + 1, y0, ch) * fx;
+        const bot = at(x0, y0 + 1, ch) * (1 - fx) + at(x0 + 1, y0 + 1, ch) * fx;
+        acc[ch] += top * (1 - fy) + bot * fy;
+      }
+      acc[3]++;
+    };
+    const area = (acc, X, Y, ys, ye, xs, xe) => { for (let y = Y + a(ys); y < Y + a(ye); y++) for (let x = X + a(xs); x < X + a(xe); x++) add(acc, x, y); };
+    const feats = new Map();
+    for (let r = 0; r < GRID_H; r++)
+      for (let c = 0; c < GRID_W; c++) {
+        if (rows[r][c] !== "#") continue;
+        const X = c * px, Y = r * px, cen = [0, 0, 0, 0], rim = [0, 0, 0, 0];
+        area(cen, X, Y, 5, 11, 5, 11);
+        area(rim, X, Y, 2, 4, 4, 12); area(rim, X, Y, 12, 14, 4, 12);
+        area(rim, X, Y, 4, 12, 2, 4); area(rim, X, Y, 4, 12, 12, 14);
+        feats.set(r * 10 + c, [cen[0] / cen[3], cen[1] / cen[3], cen[2] / cen[3], rim[0] / rim[3], rim[1] / rim[3], rim[2] / rim[3]]);
+      }
+    return feats;
+  }
+
+  const chroma = (v, o = 0) => Math.max(v[o], v[o + 1], v[o + 2]) - Math.min(v[o], v[o + 1], v[o + 2]);
+  const fdist = (p, q) => { let t = 0; for (let i = 0; i < p.length; i++) t += (p[i] - q[i]) ** 2; return Math.sqrt(t); };
+  const meanOf = (X, idx, n = 6) => { const m = new Array(n).fill(0); for (const i of idx) for (let k = 0; k < n; k++) m[k] += X[i][k]; return m.map((v) => v / idx.length); };
+  const argBest = (n, f, better) => { let b = 0; for (let i = 1; i < n; i++) if (better(f(i), f(b))) b = i; return b; };
+
+  function lloyd(X, seeds, iters = 8) {
+    let C = seeds.map((i) => X[i].slice());
+    const label = () => X.map((x) => argBest(C.length, (j) => fdist(x, C[j]), (u, v) => u < v));
+    let lab = null;
+    for (let it = 0; it < iters; it++) {
+      lab = label();
+      C = C.map((c, j) => { const idx = []; lab.forEach((l, i) => l === j && idx.push(i)); return idx.length ? meanOf(X, idx) : c; });
+    }
+    lab = label();
+    let inertia = 0;
+    X.forEach((x, i) => (inertia += fdist(x, C[lab[i]]) ** 2));
+    return [lab, C, inertia];
+  }
+
+  function kmeans(X, k) {
+    const cen = (i) => chroma(X[i]), rimC = (i) => chroma(X[i], 3), rimSum = (i) => X[i][3] + X[i][4] + X[i][5];
+    const lt = (u, v) => u < v, gt = (u, v) => u > v;
+    const starts = [argBest(X.length, cen, lt), argBest(X.length, cen, gt), argBest(X.length, rimC, gt), argBest(X.length, rimSum, lt)];
+    let best = null;
+    for (const s0 of starts) {
+      const seeds = [s0];
+      while (seeds.length < Math.min(k, X.length)) seeds.push(argBest(X.length, (i) => Math.min(...seeds.map((s) => fdist(X[i], X[s]))), gt));
+      const r = lloyd(X, seeds);
+      if (!best || r[2] < best[2] - 1e-6) best = r;
+    }
+    return best[0];
+  }
+
+  function styleClusters(X) {
+    const lab = kmeans(X, 3);
+    const groups = [];
+    for (let j = 0; j <= Math.max(...lab); j++) groups.push([j]);
+    const stat = (g) => {
+      const idx = []; lab.forEach((l, i) => g.includes(l) && idx.push(i));
+      const c = meanOf(X, idx);
+      return [c, Math.sqrt(idx.reduce((t, i) => t + fdist(X[i], c) ** 2, 0) / idx.length)];
+    };
+    while (groups.length > 1) {
+      const st = groups.map(stat);
+      let best = null;
+      for (let i = 0; i < groups.length; i++)
+        for (let j = i + 1; j < groups.length; j++) {
+          const d = fdist(st[i][0], st[j][0]);
+          if ((d < MERGE_FLOOR || d < MERGE_SPREAD * (st[i][1] + st[j][1])) && (!best || d < best[0])) best = [d, i, j];
+        }
+      if (!best) break;
+      groups[best[1]].push(...groups.splice(best[2], 1)[0]);
+    }
+    const out = lab.map((l) => groups.findIndex((g) => g.includes(l)));
+    const st = groups.map((g, gi) => { const idx = []; out.forEach((o, i) => o === gi && idx.push(i)); const c = meanOf(X, idx); return [c, Math.sqrt(idx.reduce((t, i) => t + fdist(X[i], c) ** 2, 0) / idx.length)]; });
+    return [out, st.map((x) => x[0]), st.map((x) => x[1])];
+  }
+
+  // How badly rim = a*colour + b*white fits, with a, b >= 0.
+  function mixResidual(rim, white, colour) {
+    const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    const cc = dot(colour, colour), ww = dot(white, white), cw = dot(colour, white), cr = dot(colour, rim), wr = dot(white, rim);
+    const det = cc * ww - cw * cw;
+    const res = (a, b) => Math.hypot(rim[0] - a * colour[0] - b * white[0], rim[1] - a * colour[1] - b * white[1], rim[2] - a * colour[2] - b * white[2]);
+    if (Math.abs(det) > 1e-9) {
+      const a = (cr * ww - wr * cw) / det, b = (wr * cc - cr * cw) / det;
+      if (a >= 0 && b >= 0) return res(a, b);
+    }
+    let best = Math.hypot(rim[0], rim[1], rim[2]);
+    best = Math.min(best, res(Math.max(0, cr / Math.max(cc, 1e-9)), 0), res(0, Math.max(0, wr / Math.max(ww, 1e-9))));
+    return best;
+  }
+
+  function nameClusters(cents, hint) {
+    const names = cents.map(() => "#");
+    const mean3 = (v, o) => (v[o] + v[o + 1] + v[o + 2]) / 3;
+    const score = cents.map((c) => chroma(c, 3) - chroma(c) + mean3(c, 0) - mean3(c, 3));
+    const g = argBest(cents.length, (i) => score[i], (u, v) => u > v);
+    const second = Math.max(-1e9, ...score.filter((_, i) => i !== g));
+    if (score[g] >= HOLLOW_SCORE && score[g] >= second + 10 && chroma(cents[g]) < HOLLOW_CHROMA) names[g] = "1";
+    let rest = names.flatMap((n, i) => (n === "#" ? [i] : []));
+    if (names.includes("1") && rest.length) {
+      const hollow = cents[names.indexOf("1")];
+      const res = new Map(rest.map((i) => [i, mixResidual(hollow.slice(3), hollow.slice(0, 3), cents[i].slice(0, 3))]));
+      const order = rest.slice().sort((a, b) => res.get(a) - res.get(b));
+      if (order.length > 1) {
+        if (res.get(order[1]) - res.get(order[0]) > MIX_MARGIN) { names[order[0]] = "2"; names[order[1]] = "3"; }
+      } else if (res.get(order[0]) < SOLID_FIT) names[order[0]] = "2";
+    }
+    if (hint && names.includes("#") && !names.includes(hint[1])) {
+      const d = cents.map((c, i) => [fdist(c.slice(0, 3), hint[0]), i]).sort((a, b) => a[0] - b[0]);
+      if (d[0][0] < PIECE_NEAR && (d.length === 1 || d[1][0] - d[0][0] > 15) && names[d[0][1]] === "#") names[d[0][1]] = hint[1];
+    }
+    rest = names.flatMap((n, i) => (n === "#" ? [i] : []));
+    const free = ["2", "3"].filter((s) => !names.includes(s));
+    if (rest.length === 1 && free.length === 1 && names.includes("1")) names[rest[0]] = free[0];
+    return names;
+  }
+
+  // rows: cells ('#' filled); piece: from splitPiece. Returns rows of
+  // '.', '1', '2', '3', '#'.
+  function cellStyles(feats, rows, piece) {
+    const style = new Map(), pcells = new Set();
+    let hint = null;
+    if (piece) {
+      const st = STYLE_OF[piece.type];
+      for (const [r, c] of piece.cells) { pcells.add(r * 10 + c); style.set(r * 10 + c, st); }
+      const f = [...pcells].filter((k) => feats.has(k)).map((k) => feats.get(k));
+      if (f.length) hint = [[0, 1, 2].map((ch) => f.reduce((t, v) => t + v[ch], 0) / f.length), st];
+    }
+    const left = [...feats.keys()].filter((k) => !pcells.has(k)).sort((a, b) => a - b);
+    if (left.length) {
+      const X = left.map((k) => feats.get(k));
+      const [lab, cents, spreads] = styleClusters(X);
+      const names = nameClusters(cents, hint).map((n, i) => (spreads[i] <= SPREAD_MAX ? n : "#"));
+      left.forEach((k, i) => style.set(k, names[lab[i]]));
+    }
+    return rows.map((row, r) => [...row].map((ch, c) => (ch === "#" ? style.get(r * 10 + c) || "#" : ".")).join(""));
+  }
+
+  // Mean centre colour (RGB) of each style seen.
+  function paletteColours(styles, feats) {
+    const out = {};
+    for (const s of ["1", "2", "3"]) {
+      const f = [];
+      styles.forEach((row, r) => [...row].forEach((ch, c) => ch === s && feats.has(r * 10 + c) && f.push(feats.get(r * 10 + c))));
+      if (f.length) out[s] = [0, 1, 2].map((ch) => Math.round(f.reduce((t, v) => t + v[ch], 0) / f.length));
+    }
+    return out;
+  }
+
   const BASE = { I: ["####"], O: ["##", "##"], T: ["###", ".#."], S: [".##", "##."], Z: ["##.", ".##"], J: ["###", "..#"], L: ["###", "#.."] };
   const normCells = (cells) => {
     const r0 = Math.min(...cells.map((p) => p[0])), c0 = Math.min(...cells.map((p) => p[1]));
@@ -1236,11 +1408,15 @@
       clock("next", t0);
       t0 = performance.now();
       if (opts.cells !== false) {
-        const rows = boardCellsAt(rgba, boardCorners(hud));
+        const corners = boardCorners(hud);
+        const rows = boardCellsAt(rgba, corners);
         const [board, piece] = splitPiece(rows);
+        const feats = boardFeatures(rgba, corners, rows);
         p.cells = rows;
         p.board = board;
         p.piece = piece;
+        p.styles = cellStyles(feats, rows, piece); // filled cells as 1/2/3, '#' unsure
+        p.palette = paletteColours(p.styles, feats); // style -> RGB
       }
       clock("board", t0);
       players.push(p);
@@ -1421,5 +1597,5 @@
     return [a, b, c - a, d - b];
   }
 
-  return { analyze, session, detectFrame, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
+  return { analyze, session, detectFrame, detect, findQuads, fitHuds, readField, boardImage, boardCells, splitPiece, cellStyles, boardFeatures, readNext, homography, apply, layout: { BOXES, FIELDS, GRID } };
 });
