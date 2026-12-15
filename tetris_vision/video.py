@@ -35,14 +35,19 @@ def frames(path: str, fps: float) -> Iterator[tuple[float, np.ndarray]]:
 
 @dataclass
 class Stable:
-    """Accept a new value only after it has been read `hold` times in a row."""
+    """Accept a new value only after it has been read `hold` times in a row.
+
+    `since` is when the accepted value first appeared.
+    """
 
     hold: int = 3
     value: Any = None
+    since: float | None = None
     _cand: Any = None
     _count: int = 0
+    _cand_since: float | None = None
 
-    def update(self, v: Any) -> bool:
+    def update(self, v: Any, t: float = 0.0) -> bool:
         """Feed a reading; return True if the accepted value changed."""
         if v is None:
             return False
@@ -52,38 +57,63 @@ class Stable:
         if v == self._cand:
             self._count += 1
         else:
-            self._cand, self._count = v, 1
+            self._cand, self._count, self._cand_since = v, 1, t
         if self._count >= self.hold:
-            self.value, self._cand, self._count = v, None, 0
+            self.value, self.since = v, self._cand_since
+            self._cand, self._count = None, 0
             return True
         return False
 
 
+GAIN_WINDOW = 2.0  # seconds; see PlayerTrack
+EARLY = 0.5
+
+
 @dataclass
 class PlayerTrack:
+    """Stable readings and clear events for one player.
+
+    A clear's score gain is the first score change that appeared on screen
+    from EARLY seconds before the lines changed to GAIN_WINDOW after, minus
+    the score before it. Event times are when changes first appeared.
+    """
+
     score: Stable = field(default_factory=Stable)
     lines: Stable = field(default_factory=Stable)
     level: Stable = field(default_factory=Stable)
     events: list[dict[str, Any]] = field(default_factory=list)
     _last_lines: int | None = None
-    _last_score: int | None = None
+    _score_hist: list[tuple[float, int]] = field(default_factory=list)
+    _pending: dict[str, Any] | None = None
+
+    def _fill(self, ev: dict[str, Any]) -> bool:
+        h = self._score_hist
+        for i, (t, _) in enumerate(h):
+            if ev["t"] - EARLY <= t <= ev["t"] + GAIN_WINDOW:
+                if i == 0:
+                    return False
+                ev["score_gain"] = h[i][1] - h[i - 1][1]
+                return True
+        return False
 
     def update(self, t: float, p: dict[str, Any]) -> None:
-        self.score.update(p.get("score"))
-        self.level.update(p.get("level"))
-        if self.lines.update(p.get("lines")):
-            new = self.lines.value
-            old = self._last_lines
+        if self.score.update(p.get("score"), t):
+            self._score_hist = (self._score_hist + [(self.score.since, self.score.value)])[-64:]
+            if self._pending is not None and self._fill(self._pending):
+                self._pending = None
+        if self._pending is not None and t - self._pending["t"] > GAIN_WINDOW:
+            self._pending = None
+        self.level.update(p.get("level"), t)
+        if self.lines.update(p.get("lines"), t):
+            new, old, at = self.lines.value, self._last_lines, round(self.lines.since, 2)
             if old is not None and new < old:
-                self.events.append({"t": round(t, 2), "type": "new_game"})
+                self.events.append({"t": at, "type": "new_game"})
             elif old is not None and new > old:
-                n = new - old
-                ev = {"t": round(t, 2), "type": "clear", "lines": n, "total_lines": new, "level": self.level.value}
-                if self.score.value is not None and self._last_score is not None:
-                    ev["score_gain"] = self.score.value - self._last_score
+                ev = {"t": at, "type": "clear", "lines": new - old, "total_lines": new, "level": self.level.value, "score_gain": None}
+                if not self._fill(ev):
+                    self._pending = ev
                 self.events.append(ev)
             self._last_lines = new
-            self._last_score = self.score.value
 
     def summary(self) -> dict[str, Any]:
         clears = [e for e in self.events if e["type"] == "clear"]

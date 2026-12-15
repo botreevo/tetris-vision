@@ -10,7 +10,30 @@ Reads the game state from photos, screenshots and videos of **Tetris Effect: Con
 
 Video adds a timeline (one JSON line per sample) and a summary: clears by type (single to tetris), tetris rate, and the score gained by each clear.
 
-## Use
+## Web app
+
+**https://botreevo.github.io/tetris-vision/** runs the same detector in the browser, on your phone camera or on a photo or video file. Nothing is uploaded. Point the camera at the TV, press **Record**, and **Download recording** gives a JSON file of just the encoded state:
+
+```json
+{
+  "format": "tetris-vision/1",
+  "started": "2026-12-15T05:50:00.000Z",
+  "entries": [
+    {"t": 1.75, "players": [
+      {"score": 15636, "lines": 4, "level": 12, "next": "O",
+       "board": ["..........", "...", "#########."],
+       "piece": {"type": "I", "cells": [[4, 9], [5, 9], [6, 9], [7, 9]]}}
+    ]}
+  ],
+  "events": [{"t": 3.93, "type": "clear", "lines": 4, "total_lines": 8, "level": 12, "score_gain": 15704, "player": 1}]
+}
+```
+
+An entry is written whenever a settled value changes: score, lines, level, NEXT or the locked board. A value settles after it reads the same 3 frames running, and only confident digit reads count. `piece` is the falling piece in that frame, which is not smoothed. Times are seconds from the start of the recording, taken from when a change first appeared on screen. `score_gain` is `null` when no score change was seen within 2 seconds of the clear.
+
+`web/vision.js` is a line-for-line port of the Python package onto [OpenCV.js](https://docs.opencv.org/) (vendored in `web/vendor`), run in a Web Worker. After the first full read it tracks each digit field's alignment, so a frame costs about 100 ms on a laptop. `web/test/parity.cjs` checks it against the Python results, and it currently agrees on every field. `web/test/browser.cjs` drives the page in headless Chromium with a fake camera.
+
+## Use (Python)
 
 ```
 pip install -e .            # opencv-python-headless, numpy

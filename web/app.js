@@ -1,0 +1,337 @@
+/* tetris-vision web app: camera or file in, overlay and a recording of the encoded state out. */
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const video = $("video");
+const CAPTURE_MAX = 1920; // longest side of frames sent to the worker
+const DETECT_MAX = 1280; // the worker finds boxes at this size
+const RETRY_EVERY = 1.0; // seconds between full digit searches when unsure
+const HOLD = 3; // a value must be read this many frames running to count
+const GAIN_WINDOW = 2, EARLY = 0.5; // seconds; see Track
+
+const worker = new Worker("worker.js");
+let ready = false, busy = false, source = null, stream = null, nextId = 1;
+let aligns = null, lastRetry = 0, frames = 0, fpsT = performance.now(), fpsN = 0;
+let tracks = [], recording = null, lastRecording = null, wakeLock = null;
+const grab = document.createElement("canvas");
+const gctx = grab.getContext("2d", { willReadFrequently: true });
+
+// ---------- stable values and events (see tetris_vision/video.py) ----------
+class Stable {
+  // Accepts a value once read `hold` times running; `from` is when it first appeared.
+  constructor(hold = HOLD) { this.hold = hold; this.value = null; this.from = null; this.cand = null; this.count = 0; this.since = null; }
+  update(v, t) {
+    if (v === null || v === undefined) return false;
+    if (v === this.value) { this.cand = null; this.count = 0; return false; }
+    if (v === this.cand) this.count++;
+    else { this.cand = v; this.count = 1; this.since = t; }
+    if (this.count >= this.hold) { this.value = v; this.from = this.since; this.cand = null; this.count = 0; return true; }
+    return false;
+  }
+}
+
+class Track {
+  // A clear's score gain is the first score change that appeared on screen
+  // within EARLY seconds before the lines changed (or any time after, up to
+  // GAIN_WINDOW), minus the score before it. Times are when values first
+  // appeared, not when they settled.
+  constructor() {
+    this.score = new Stable(); this.lines = new Stable(); this.level = new Stable();
+    this.next = new Stable(); this.board = new Stable();
+    this.piece = null; this.lastLines = null; this.scoreHist = []; this.pending = null;
+  }
+  fill(ev) {
+    const h = this.scoreHist;
+    const i = h.findIndex(([t]) => t >= ev.t - EARLY && t <= ev.t + GAIN_WINDOW);
+    if (i <= 0) return false;
+    ev.score_gain = h[i][1] - h[i - 1][1];
+    return true;
+  }
+  update(t, p) {
+    let changed = false, event = null;
+    if (this.score.update(p.score_ok ? p.score : null, t)) {
+      changed = true;
+      this.scoreHist.push([this.score.from, this.score.value]);
+      if (this.scoreHist.length > 64) this.scoreHist.shift();
+      if (this.pending && this.fill(this.pending)) this.pending = null;
+    }
+    if (this.pending && t - this.pending.t > GAIN_WINDOW) this.pending = null;
+    changed = this.level.update(p.level_ok ? p.level : null, t) || changed;
+    changed = this.next.update(p.next, t) || changed;
+    if (p.board) changed = this.board.update(p.board.join("/"), t) || changed;
+    this.piece = p.piece || null;
+    if (this.lines.update(p.lines_ok ? p.lines : null, t)) {
+      changed = true;
+      const now = this.lines.value, was = this.lastLines, at = this.lines.from;
+      if (was !== null && now < was) event = { t: at, type: "new_game" };
+      else if (was !== null && now > was) {
+        event = { t: at, type: "clear", lines: now - was, total_lines: now, level: this.level.value, score_gain: null };
+        if (!this.fill(event)) this.pending = event;
+      }
+      this.lastLines = now;
+    }
+    return { changed, event };
+  }
+  state() {
+    return {
+      score: this.score.value, lines: this.lines.value, level: this.level.value, next: this.next.value,
+      board: this.board.value ? this.board.value.split("/") : null, piece: this.piece,
+    };
+  }
+}
+
+// ---------- worker ----------
+worker.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === "ready") {
+    ready = true;
+    $("status").textContent = "Ready.";
+    $("camera").disabled = false;
+    return;
+  }
+  busy = false;
+  if (m.error) { $("status").textContent = "Error: " + m.error; return; }
+  onResult(m.result, m.ms, m.t);
+};
+worker.onerror = (e) => ($("status").textContent = "Worker failed: " + e.message);
+
+function send(t) {
+  const w = grab.width, h = grab.height;
+  const data = gctx.getImageData(0, 0, w, h);
+  const now = performance.now() / 1000;
+  const retry = now - lastRetry > RETRY_EVERY;
+  if (retry) lastRetry = now;
+  busy = true;
+  shown = { canvas: copyCanvas(grab), t };
+  worker.postMessage({ id: nextId++, width: w, height: h, buffer: data.data.buffer, opts: { maxSide: DETECT_MAX, aligns, retry } }, [data.data.buffer]);
+}
+
+let shown = null;
+function copyCanvas(c) {
+  const k = document.createElement("canvas");
+  k.width = c.width; k.height = c.height;
+  k.getContext("2d").drawImage(c, 0, 0);
+  return k;
+}
+
+function capture(el, w, h) {
+  const s = Math.min(1, CAPTURE_MAX / Math.max(w, h));
+  grab.width = Math.round(w * s); grab.height = Math.round(h * s);
+  gctx.drawImage(el, 0, 0, grab.width, grab.height);
+}
+
+function tick() {
+  if (source === "camera" || source === "video") {
+    if (ready && !busy && video.readyState >= 2 && video.videoWidth) {
+      capture(video, video.videoWidth, video.videoHeight);
+      send(source === "video" ? video.currentTime : performance.now() / 1000);
+    }
+    if (source === "video" && video.ended && !busy) stopSource();
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---------- results ----------
+function onResult(r, ms, _) {
+  frames++; fpsN++;
+  const now = performance.now();
+  if (now - fpsT > 1000) { $("fps").textContent = `${(fpsN * 1000 / (now - fpsT)).toFixed(1)} frames/s, ${ms} ms each`; fpsT = now; fpsN = 0; }
+  aligns = r.players.length ? r.aligns : null;
+  draw(r);
+  const t = shown ? shown.t : 0;
+  while (tracks.length < r.players.length) tracks.push(new Track());
+  let changed = false;
+  r.players.forEach((p, i) => {
+    const u = tracks[i].update(t, p);
+    changed = changed || u.changed;
+    if (u.event && recording) { u.event.player = i + 1; recording.events.push(u.event); } // times made relative at download
+  });
+  if (recording) {
+    recording.frames++;
+    if (changed && tracks.length) recording.entries.push({ t, players: tracks.map((tr) => tr.state()) });
+    updateRec();
+  }
+  renderPlayers(r);
+  $("status").textContent = r.players.length ? `${r.players.length} board${r.players.length > 1 ? "s" : ""} found.` : "No board found yet.";
+  if (source === "image") { $("hint").textContent = "Photo analysed. Open another or start the camera."; }
+}
+
+
+function draw(r) {
+  const src = shown && shown.canvas;
+  if (!src) return;
+  view.width = src.width; view.height = src.height;
+  ctx.drawImage(src, 0, 0);
+  const lw = Math.max(2, src.width / 600);
+  r.huds.forEach((h, i) => {
+    for (const [name, [q, seen]] of Object.entries(h.boxes)) {
+      poly(q, seen ? "#3ddc84" : "#ffa000", lw);
+    }
+    poly(h.corners, "#ff4dff", lw * 1.5);
+    const p = r.players[i];
+    const bl = h.corners[3];
+    const label = `${fmt(p.score, p.score_ok)}  L${fmt(p.lines, p.lines_ok)}  Lv${fmt(p.level, p.level_ok)}  next ${p.next || "?"}`;
+    ctx.font = `${Math.round(lw * 9)}px system-ui, sans-serif`;
+    ctx.lineWidth = lw * 2; ctx.strokeStyle = "#000"; ctx.fillStyle = "#fff";
+    ctx.strokeText(label, bl[0], bl[1] + lw * 12);
+    ctx.fillText(label, bl[0], bl[1] + lw * 12);
+  });
+}
+
+function poly(q, color, lw) {
+  ctx.beginPath();
+  q.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.stroke();
+}
+
+const fmt = (v, ok) => (v === null || v === undefined ? "?" : ok ? String(v) : `${v}?`);
+const PIECE_COLOURS = { I: "#00bcd4", O: "#ffeb3b", T: "#9c27b0", S: "#4caf50", Z: "#f44336", J: "#3f51b5", L: "#ff9800" };
+
+function renderPlayers(r) {
+  const aside = $("players");
+  while (aside.children.length > r.players.length) aside.lastChild.remove();
+  r.players.forEach((p, i) => {
+    let el = aside.children[i];
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "player";
+      el.innerHTML = `<canvas width="80" height="160"></canvas><dl></dl>`;
+      aside.appendChild(el);
+    }
+    const st = tracks[i] ? tracks[i].state() : {};
+    const c = el.querySelector("canvas").getContext("2d");
+    c.fillStyle = "#000"; c.fillRect(0, 0, 80, 160);
+    (p.board || []).forEach((row, y) => [...row].forEach((v, x) => { if (v === "#") { c.fillStyle = "#b0b0b0"; c.fillRect(x * 8, y * 8, 7, 7); } }));
+    if (p.piece) { c.fillStyle = PIECE_COLOURS[p.piece.type]; p.piece.cells.forEach(([y, x]) => c.fillRect(x * 8, y * 8, 7, 7)); }
+    const cls = (ok) => (ok ? "" : ' class="unsure"');
+    el.querySelector("dl").innerHTML =
+      `<dt>Player</dt><dd>${i + 1}</dd>` +
+      `<dt>Score</dt><dd${cls(p.score_ok)}>${fmt(p.score, true)}</dd>` +
+      `<dt>Lines</dt><dd${cls(p.lines_ok)}>${fmt(p.lines, true)}</dd>` +
+      `<dt>Level</dt><dd${cls(p.level_ok)}>${fmt(p.level, true)}</dd>` +
+      `<dt>Next</dt><dd>${p.next || "?"}</dd>` +
+      `<dt>Piece</dt><dd>${p.piece ? p.piece.type : "–"}</dd>` +
+      (source !== "image" ? `<dt>Settled</dt><dd>${st.score ?? "?"} / ${st.lines ?? "?"}</dd>` : "");
+  });
+}
+
+// ---------- sources ----------
+async function startCamera() {
+  stopSource();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+  } catch (e) {
+    $("status").textContent = "Camera unavailable: " + e.message;
+    return;
+  }
+  video.srcObject = stream;
+  await video.play();
+  source = "camera";
+  resetTracking();
+  $("camera").textContent = "Stop camera";
+  $("record").disabled = false;
+  $("status").textContent = "Looking for boards…";
+}
+
+function stopSource() {
+  if (recording) stopRecording();
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  if (source === "video") { video.pause(); URL.revokeObjectURL(video.src); }
+  video.removeAttribute("src"); video.srcObject = null;
+  source = null;
+  $("camera").textContent = "Start camera";
+  $("record").disabled = true;
+}
+
+function resetTracking() { tracks = []; aligns = null; lastRetry = 0; }
+
+$("camera").onclick = () => (source === "camera" ? stopSource() : startCamera());
+
+$("file").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f || !ready) return;
+  stopSource();
+  resetTracking();
+  if (f.type.startsWith("video/")) {
+    video.src = URL.createObjectURL(f);
+    await video.play().catch(() => {});
+    source = "video";
+    $("record").disabled = false;
+    startRecording(); // a file is always recorded; download when it ends
+    $("status").textContent = "Analysing video…";
+  } else {
+    const img = new Image();
+    img.onload = () => {
+      source = "image";
+      capture(img, img.naturalWidth, img.naturalHeight);
+      lastRetry = 0;
+      aligns = null;
+      send(0);
+      URL.revokeObjectURL(img.src);
+    };
+    img.src = URL.createObjectURL(f);
+    $("status").textContent = "Analysing photo…";
+  }
+};
+
+// ---------- recording ----------
+async function startRecording() {
+  recording = { t0: source === "video" ? 0 : performance.now() / 1000, started: new Date().toISOString(), source, entries: [], events: [], frames: 0 };
+  tracks = [];
+  $("record").textContent = "Stop recording";
+  $("record").classList.add("on");
+  $("download").disabled = true;
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (_) { wakeLock = null; }
+  updateRec();
+}
+
+function stopRecording() {
+  if (!recording) return;
+  lastRecording = recording;
+  recording = null;
+  $("record").textContent = "Record";
+  $("record").classList.remove("on");
+  $("download").disabled = !lastRecording.entries.length;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  updateRec();
+}
+
+function updateRec() {
+  const el = $("rec");
+  if (recording) {
+    el.className = "on";
+    el.textContent = `● recording: ${recording.entries.length} states, ${recording.events.filter((e) => e.type === "clear").length} clears`;
+  } else if (lastRecording) {
+    el.className = "";
+    el.textContent = `Recorded ${lastRecording.entries.length} states over ${lastRecording.frames} frames.`;
+  }
+}
+
+$("record").onclick = () => (recording ? stopRecording() : startRecording());
+
+$("download").onclick = () => {
+  if (!lastRecording) return;
+  const { t0, ...rest } = lastRecording;
+  const r2 = (t) => Math.round((t - t0) * 100) / 100;
+  const doc = {
+    format: "tetris-vision/1",
+    ...rest,
+    entries: rest.entries.map((e) => ({ ...e, t: r2(e.t) })),
+    events: rest.events.map((e) => ({ ...e, t: r2(e.t) })),
+  };
+  const blob = new Blob([JSON.stringify(doc)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `tetris-${rest.started.replace(/[:.]/g, "-")}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+window.addEventListener("beforeunload", (e) => { if (recording && recording.entries.length) { e.preventDefault(); e.returnValue = ""; } });

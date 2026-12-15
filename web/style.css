@@ -1,0 +1,26 @@
+:root { color-scheme: dark; --bg: #111317; --panel: #1b1e24; --fg: #e8e8e8; --dim: #9aa0a6; --ok: #4caf50; --warn: #ff9800; --rec: #e53935; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.4 system-ui, sans-serif; display: flex; flex-direction: column; min-height: 100vh; }
+header, footer { display: flex; gap: 1em; align-items: baseline; padding: 0.5em 1em; }
+header h1 { font-size: 1.1em; margin: 0; }
+#status { color: var(--dim); }
+#controls { display: flex; flex-wrap: wrap; gap: 0.5em; padding: 0 1em 0.5em; }
+button, .file { background: var(--panel); color: var(--fg); border: 1px solid #333; border-radius: 6px; padding: 0.5em 0.9em; font: inherit; cursor: pointer; }
+button:disabled { opacity: 0.4; cursor: default; }
+button.on { border-color: var(--rec); color: #fff; background: #3a1414; }
+.file input { display: none; }
+main { flex: 1; display: flex; flex-wrap: wrap; gap: 1em; padding: 0 1em; align-items: flex-start; }
+#stage { flex: 3 1 480px; position: relative; }
+#view { width: 100%; background: #000; border-radius: 6px; display: block; }
+#hint { color: var(--dim); margin: 0.5em 0; }
+aside { flex: 1 1 220px; display: flex; flex-wrap: wrap; gap: 1em; }
+.player { background: var(--panel); border-radius: 6px; padding: 0.6em; display: flex; gap: 0.8em; }
+.player canvas { image-rendering: pixelated; background: #000; }
+.player dl { margin: 0; display: grid; grid-template-columns: auto auto; gap: 0.1em 0.6em; font-variant-numeric: tabular-nums; }
+.player dt { color: var(--dim); }
+.player dd { margin: 0; }
+.unsure { color: var(--warn); }
+footer { color: var(--dim); font-size: 0.9em; }
+footer a { color: var(--dim); margin-left: auto; }
+#rec.on { color: var(--rec); }
+video { display: none; }

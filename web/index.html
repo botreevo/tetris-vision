@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tetris-vision</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>tetris-vision</h1>
+    <span id="status">Loading OpenCV…</span>
+  </header>
+
+  <div id="controls">
+    <button id="camera" disabled>Start camera</button>
+    <button id="record" disabled>Record</button>
+    <button id="download" disabled>Download recording</button>
+    <label class="file">Open photo or video<input id="file" type="file" accept="image/*,video/*"></label>
+  </div>
+
+  <main>
+    <div id="stage">
+      <canvas id="view"></canvas>
+      <p id="hint">Point the camera at the TV so both boards and their score boxes are in view. Classic Score Attack only.</p>
+    </div>
+    <aside id="players"></aside>
+  </main>
+
+  <footer>
+    <span id="rec"></span>
+    <span id="fps"></span>
+    <a href="https://github.com/botreevo/tetris-vision">source</a>
+  </footer>
+
+  <video id="video" playsinline muted></video>
+  <script src="app.js"></script>
+</body>
+</html>
