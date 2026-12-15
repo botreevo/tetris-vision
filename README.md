@@ -43,7 +43,7 @@ Image output, one entry per player, left to right:
 
 ## Accuracy
 
-**Real footage: one frame.** The only real reference so far is a 1280x720 head-to-head frame from official footage (`tests/fixtures`). On it, everything reads exactly: both boards' corners, all 400 cells, both scores, lines and levels. The font shapes were measured from this same frame, so it confirms consistency, not generality.
+**Real footage: one frame.** The only real reference so far is a 1280x720 head-to-head frame: the thumbnail of an [official video on Classic Score Attack](https://www.youtube.com/watch?v=1iCX7Z9BZuU). It is the game's artwork, so it isn't in this repository; `tests/fetch_fixtures.sh` downloads it. On it, everything reads exactly: both boards' corners, all 400 cells, both scores, lines and levels. The font shapes were measured from this same frame, so it confirms consistency, not generality.
 
 **Simulated phone photos** (`tests/synth.py`). The frame is shown on a TV in a cluttered room and shot by a pinhole camera, with:
 
@@ -69,7 +69,7 @@ Photos are 2400-4000 px wide with the TV filling 50-95% of the width. "Mild" mea
 
 Digit reading depends on resolution. *Mag* is photo pixels per pixel of the 720p frame (a font pixel is 1.25 frame pixels). A 12 MP phone photo with the TV filling 60% of the frame is about mag 1.9. Below mag 1.6 the simulated photos blur a 720p source that was already soft, so those rows are pessimistic for a real 1080p or 4K TV.
 
-Run it: `python tests/eval_synth.py --n 60 [--hard] [--save DIR]`. Tests: `pytest tests`.
+Run it (after `sh tests/fetch_fixtures.sh`): `python tests/eval_synth.py --n 60 [--hard] [--save DIR]`. Tests: `pytest tests`.
 
 ## Known gaps
 
@@ -83,3 +83,5 @@ Run it: `python tests/eval_synth.py --n 60 [--hard] [--save DIR]`. Tests: `pytes
 - **3 vs 8 and 0 vs 8** are the usual misreads when blurry. Check `score_ok`; in video, a value only changes after it holds for 3 samples.
 - **Occupancy** is brightness-only and counts the falling piece. It is a stand-in for the downstream board model.
 - **Score gain per clear** assumes score and lines settle in the same samples.
+
+Not affiliated with the makers of Tetris Effect: Connected. Tetris is a trademark of The Tetris Company.

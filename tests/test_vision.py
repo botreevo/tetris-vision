@@ -16,6 +16,7 @@ from tetris_vision.analyze import analyze  # noqa: E402
 from tetris_vision.video import Stable  # noqa: E402
 
 FRAME = cv2.imread(os.path.join(HERE, "fixtures", VS_FRAME))
+pytestmark = pytest.mark.skipif(FRAME is None, reason="run tests/fetch_fixtures.sh to download the reference frame")
 
 
 def test_clean_frame_reads_exactly():

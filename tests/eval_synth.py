@@ -73,6 +73,8 @@ def main() -> None:
     args = ap.parse_args()
 
     frame = cv2.imread(os.path.join(FIXTURES, VS_FRAME))
+    if frame is None:
+        sys.exit("run tests/fetch_fixtures.sh to download the reference frame")
     rng = np.random.default_rng(args.seed)
     rows = []
     for i in range(args.n):
