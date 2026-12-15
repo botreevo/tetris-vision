@@ -1,0 +1,76 @@
+# tetris-vision
+
+Reads the game state from photos, screenshots and videos of **Tetris Effect: Connected, Classic Score Attack**, single player or head to head. For each player on screen it finds:
+
+- the four corners of the 10x20 playfield (top-left, top-right, bottom-right, bottom-left, in image pixels),
+- score, lines and speed level, each with a confidence and an `_ok` flag,
+- a rectified image of the playfield, for a downstream model to encode the board,
+- a provisional 10x20 occupancy grid (`#` filled, `.` empty; the falling piece counts as filled).
+
+Video adds a timeline (one JSON line per sample) and a summary: clears by type (single to tetris), tetris rate, and the score gained by each clear.
+
+## Use
+
+```
+pip install -e .            # opencv-python-headless, numpy
+
+python -m tetris_vision image photo.jpg --overlay check.jpg --boards boards/
+python -m tetris_vision video capture.mp4 --timeline timeline.jsonl --out summary.json
+python -m tetris_vision video phone.mp4 --moving     # handheld: re-detect every sample
+```
+
+Image output, one entry per player, left to right:
+
+```json
+{
+  "board_corners": [[367.0, 185.1], [527.0, 185.0], [527.0, 505.0], [367.1, 505.1]],
+  "boxes_seen": ["level", "lines", "next", "score", "time"],
+  "fit_rms_px": 0.19,
+  "score": 15636, "score_confidence": 0.027, "score_ok": true,
+  "lines": 4, "lines_confidence": 0.178, "lines_ok": true,
+  "level": 12, "level_confidence": 0.168, "level_ok": true,
+  "cells": ["..........", "...", "#########."]
+}
+```
+
+## How it works
+
+1. **Boxes** (`quads.py`). The HUD boxes (LINES, SCORE, NEXT, SPEED LV, TIME) have bright double borders on a dark fill. Thresholding at several global and local levels and keeping convex four-sided holes finds them, under any reasonable perspective. Corners are refined by fitting a line to each side.
+2. **Layout fit** (`hud.py`, `layout.py`). Each box hypothesis gives a homography from a canonical one-player layout, which is scored by how many other boxes it predicts. The best one is refined on all matched corners, then the search repeats for the next player. If a player's boxes are all above the board (common in blurry photos, where the small lower boxes drop out), a full homography would extrapolate badly. Such a player takes the perspective of the other player's fit, since both are on the same screen. With no other player, it gets an affine fit plus step 3.
+3. **Frame refinement** (`refine.py`). With no box below the board's middle, the bottom corners are rebuilt from the frame's inner strips, found by 1D template matching in a rectified view.
+4. **Digits** (`read.py`, `font.py`). Each field is rectified through its own box quad and matched against templates of the game's pixel font. The search covers position, pitch and blur, scoring the whole field at once. Confidence is the weakest digit's margin over its runner-up.
+5. **Cells**. The playfield is warped to 10x20 cells and each cell's centre brightness is thresholded. The threshold snaps to the widest gap in the values, because the well's glass sheen spreads out the empty cells.
+
+## Accuracy
+
+**Real footage: one frame.** The only real reference so far is a 1280x720 head-to-head frame from official footage (`tests/fixtures`). On it, everything reads exactly: both boards' corners, all 400 cells, both scores, lines and levels. The font shapes were measured from this same frame, so it confirms consistency, not generality.
+
+**Simulated phone photos** (`tests/synth.py`). The frame is shown on a TV in a cluttered room and shot by a pinhole camera, with:
+
+- lens distortion,
+- exposure, white balance and gamma shifts,
+- glare and vignetting,
+- moiré (the panel's RGB subpixels point-sampled by the sensor, which aliases),
+- defocus and motion blur,
+- noise and JPEG.
+
+Photos are 2400-4000 px wide with the TV filling 50-95% of the width. "Mild" means yaw up to 15°, pitch 10° and roll 5°; "hard" means 35°, 25° and 12°.
+
+RESULTS_TABLE
+
+Digit reading depends on resolution. *Mag* is photo pixels per pixel of the 720p frame (a font pixel is 1.25 frame pixels). A 12 MP phone photo with the TV filling 60% of the frame is about mag 1.9. Below mag 1.6 the simulated photos blur a 720p source that was already soft, so those rows are pessimistic for a real 1080p or 4K TV.
+
+Run it: `python tests/eval_synth.py --n 60 [--hard] [--save DIR]`. Tests: `pytest tests`.
+
+## Known gaps
+
+- **One real frame.** Everything is calibrated on one versus frame at level 12, so these are untested:
+  - single-player layout,
+  - other level colours,
+  - 9 in the font (drawn as an upside-down 6),
+  - real moiré and glare.
+
+  More captures are the next step.
+- **3 vs 8 and 0 vs 8** are the usual misreads when blurry. Check `score_ok`; in video, a value only changes after it holds for 3 samples.
+- **Occupancy** is brightness-only and counts the falling piece. It is a stand-in for the downstream board model.
+- **Score gain per clear** assumes score and lines settle in the same samples.

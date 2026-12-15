@@ -1,0 +1,15 @@
+[project]
+name = "tetris-vision"
+version = "0.1.0"
+description = "Read board corners, score and lines from photos and captures of Tetris Effect: Connected (Classic Score Attack)"
+requires-python = ">=3.10"
+dependencies = ["opencv-python-headless>=4.8", "numpy>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+tetris-vision = "tetris_vision.__main__:main"
+
+[tool.setuptools]
+packages = ["tetris_vision"]
