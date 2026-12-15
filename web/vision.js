@@ -708,8 +708,10 @@
     const s = vals.slice().sort((a, b) => a - b);
     let bestGap = -1, mid = t;
     for (let i = 0; i + 1 < s.length; i++) {
-      const m = (s[i] + s[i + 1]) / 2;
-      if (Math.abs(m - t) < 60 && s[i + 1] - s[i] > bestGap) { bestGap = s[i + 1] - s[i]; mid = m; }
+      // A gap counts if any of it is near Otsu's pick: a wide clean gap can
+      // have its midpoint well away from a low Otsu value.
+      const near = s[i] < t + 60 && s[i + 1] > t - 60;
+      if (near && s[i + 1] - s[i] > bestGap) { bestGap = s[i + 1] - s[i]; mid = (s[i] + s[i + 1]) / 2; }
     }
     return mid;
   }
