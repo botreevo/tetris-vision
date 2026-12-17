@@ -44,7 +44,7 @@
     6: ["..####.", ".##....", "######.", "##...##", "##...##", "##...##", ".#####."],
     7: ["#######", "##...##", "....##.", "...##..", "..##...", "..##...", "..##..."],
     8: [".#####.", "##...##", "##...##", ".#####.", "##...##", "##...##", ".#####."],
-    9: [".#####.", "##...##", "##...##", "##...##", ".######", "....##.", ".####.."],
+    9: [".#####.", "##...##", "##...##", ".######", ".....##", "##...##", ".#####."],
   };
   const SPF = 4, TILE = 8 * SPF, D = TILE * TILE;
   const BLURS = [0.35, 0.6, 0.9, 1.3];
@@ -1042,6 +1042,7 @@
     return cellRows(vals);
   }
 
+  // Rows of '#'/'.'; rows.vals keeps each cell's brightness for splitPiece.
   function cellRows(vals) {
     const thr = cellThreshold(vals);
     const rows = [];
@@ -1050,6 +1051,7 @@
       for (let c = 0; c < GRID_W; c++) s += vals[r * GRID_W + c] > thr ? "#" : ".";
       rows.push(s);
     }
+    rows.vals = vals;
     return rows;
   }
 
@@ -1286,11 +1288,12 @@
     }
   }
 
-  function splitPiece(rows) {
-    const filled = new Set();
-    rows.forEach((row, r) => [...row].forEach((v, c) => v === "#" && filled.add(r * 10 + c)));
-    const seen = new Set();
-    let best = null;
+  // Where a trail can sit relative to the piece (see pieces.py): above or beside it.
+  const TRAIL = [[-1, 0], [-2, 0], [0, -1], [0, 1], [-1, -1], [-1, 1]];
+  const SHAPE_CELLS = [...SHAPES.keys()].map((k) => k.split(";").map((p) => p.split(",").map(Number)));
+
+  function components(filled) {
+    const seen = new Set(), out = [];
     for (const start of [...filled].sort((a, b) => a - b)) {
       if (seen.has(start)) continue;
       const comp = new Set(), stack = [start];
@@ -1303,20 +1306,75 @@
           if (rr >= 0 && rr < GRID_H && cc >= 0 && cc < GRID_W && filled.has(rr * 10 + cc) && !comp.has(rr * 10 + cc)) stack.push(rr * 10 + cc);
       }
       comp.forEach((p) => seen.add(p));
+      out.push(comp);
+    }
+    return out;
+  }
+
+  const unsupported = (cells, filled, ignore) =>
+    !cells.some(([r, c]) => r + 1 >= GRID_H || (filled.has((r + 1) * 10 + c) && !ignore.has((r + 1) * 10 + c)));
+
+  // The falling piece inside a blob smeared by a camera that blends frames
+  // (see pieces.py _in_trail): { bright, row, cells } or null.
+  function inTrail(comp, filled, vals) {
+    let best = null;
+    for (const shape of SHAPE_CELLS)
+      for (const p0 of comp) {
+        // Anchor the shape's first cell (sorted) on each blob cell.
+        const r0 = Math.floor(p0 / 10) - shape[0][0], c0 = (p0 % 10) - shape[0][1];
+        const cells = shape.map(([r, c]) => [r0 + r, c0 + c]);
+        if (!cells.every(([r, c]) => c >= 0 && c < GRID_W && r >= 0 && r < GRID_H && comp.has(r * 10 + c))) continue;
+        const own = new Set(cells.map(([r, c]) => r * 10 + c));
+        const rest = [...comp].filter((p) => !own.has(p));
+        if (!TRAIL.some(([dr, dc]) => rest.every((p) => own.has(p - dr * 10 - dc) && (p % 10) - dc >= 0 && (p % 10) - dc < GRID_W))) continue;
+        if (!unsupported(cells, filled, comp)) continue;
+        const bright = cells.reduce((a, [r, c]) => a + vals[r * GRID_W + c], 0) / 4;
+        const row = Math.max(...cells.map(([r]) => r)), col = Math.min(...cells.map(([, c]) => c));
+        // Brightest, then lowest, then leftmost.
+        if (!best || bright > best.bright || (bright === best.bright && (row > best.row || (row === best.row && col < best.col)))) best = { bright, row, col, cells };
+      }
+    return best;
+  }
+
+  // Separate the falling piece from the locked board (see pieces.py).
+  function splitPiece(rows, vals = rows.vals) {
+    const filled = new Set();
+    rows.forEach((row, r) => [...row].forEach((v, c) => v === "#" && filled.add(r * 10 + c)));
+    const comps = components(filled);
+    let best = null, drop = new Set();
+    for (const comp of comps) {
       if (comp.size !== 4) continue;
       const cells = [...comp].map((p) => [Math.floor(p / 10), p % 10]);
       const type = SHAPES.get(cellKey(cells));
       if (!type) continue;
-      const supported = cells.some(([r, c]) => r + 1 >= GRID_H || (filled.has((r + 1) * 10 + c) && !comp.has((r + 1) * 10 + c)));
-      if (supported) continue;
+      if (!unsupported(cells, filled, comp)) continue;
       const top = Math.min(...cells.map((p) => p[0]));
       if (!best || top < best.top) best = { top, cells, type };
     }
+    if (!best && vals) {
+      let found = null;
+      for (const comp of comps) {
+        if (comp.size < 5 || comp.size > 8) continue;
+        const hit = inTrail(comp, filled, vals);
+        if (hit && (!found || hit.bright > found.hit.bright)) found = { hit, comp };
+      }
+      if (found) {
+        best = { cells: found.hit.cells, type: SHAPES.get(cellKey(found.hit.cells)) };
+        drop = found.comp;
+      }
+    }
     if (!best) return [rows, null];
-    const set = new Set(best.cells.map(([r, c]) => r * 10 + c));
-    const board = rows.map((row, r) => [...row].map((v, c) => (set.has(r * 10 + c) ? "." : v)).join(""));
+    best.cells.forEach(([r, c]) => drop.add(r * 10 + c));
+    const board = rows.map((row, r) => [...row].map((v, c) => (drop.has(r * 10 + c) ? "." : v)).join(""));
     const cells = best.cells.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     return [board, { type: best.type, cells }];
+  }
+
+  // The board with the piece's cells filled in again.
+  function withPiece(board, piece) {
+    if (!piece) return board;
+    const set = new Set(piece.cells.map(([r, c]) => r * 10 + c));
+    return board.map((row, r) => [...row].map((v, c) => (set.has(r * 10 + c) ? "#" : v)).join(""));
   }
 
   const NEXT_AREA = [4, 20, 78.5, 78];
@@ -1448,8 +1506,8 @@
       t0 = performance.now();
       if (opts.cells !== false) {
         const corners = boardCorners(hud);
-        const rows = boardCellsAt(rgba, corners);
-        const [board, piece] = splitPiece(rows);
+        const [board, piece] = splitPiece(boardCellsAt(rgba, corners));
+        const rows = withPiece(board, piece); // less any trail the piece left
         const feats = boardFeatures(rgba, corners, rows);
         p.cells = rows;
         p.board = board;

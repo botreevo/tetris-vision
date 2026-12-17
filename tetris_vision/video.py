@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import cv2
 import numpy as np
@@ -47,8 +47,12 @@ class Stable:
     _count: int = 0
     _cand_since: float | None = None
 
-    def update(self, v: Any, t: float = 0.0) -> bool:
-        """Feed a reading; return True if the accepted value changed."""
+    def update(self, v: Any, t: float = 0.0, plausible: Callable[[Any, Any], bool] | None = None) -> bool:
+        """Feed a reading; return True if the accepted value changed.
+
+        A change `plausible(old, new)` rejects must also be read for DOUBT
+        seconds running, so a misread digit doesn't become an event.
+        """
         if v is None:
             return False
         if v == self.value:
@@ -58,15 +62,33 @@ class Stable:
             self._count += 1
         else:
             self._cand, self._count, self._cand_since = v, 1, t
-        if self._count >= self.hold:
+        doubtful = self.value is not None and plausible is not None and not plausible(self.value, v)
+        if self._count >= self.hold and not (doubtful and t - self._cand_since < DOUBT):
             self.value, self.since = v, self._cand_since
             self._cand, self._count = None, 0
             return True
         return False
 
 
+DOUBT = 1.5  # seconds; see Stable
+
 GAIN_WINDOW = 2.0  # seconds; see PlayerTrack
 EARLY = 0.5
+
+
+def lines_ok(old: int, v: int) -> bool:
+    """Lines go up by 1-4, or back to 0 in a new game."""
+    return 0 < v - old <= 4 or v == 0
+
+
+def score_ok(level: int | None):
+    """The score goes up by at most a tetris at this level plus soft drops, or restarts near 0."""
+    return lambda old, v: 0 < v - old <= 1200 * ((29 if level is None else level) + 1) + 1000 or v < 1000
+
+
+def level_ok(lines: int | None):
+    """The level goes up by one, or anywhere early in a game."""
+    return lambda old, v: v == old + 1 or (lines or 0) < 10
 
 
 @dataclass
@@ -97,14 +119,14 @@ class PlayerTrack:
         return False
 
     def update(self, t: float, p: dict[str, Any]) -> None:
-        if self.score.update(p.get("score"), t):
+        if self.score.update(p.get("score"), t, score_ok(self.level.value)):
             self._score_hist = (self._score_hist + [(self.score.since, self.score.value)])[-64:]
             if self._pending is not None and self._fill(self._pending):
                 self._pending = None
         if self._pending is not None and t - self._pending["t"] > GAIN_WINDOW:
             self._pending = None
-        self.level.update(p.get("level"), t)
-        if self.lines.update(p.get("lines"), t):
+        self.level.update(p.get("level"), t, level_ok(self.lines.value))
+        if self.lines.update(p.get("lines"), t, lines_ok):
             new, old, at = self.lines.value, self._last_lines, round(self.lines.since, 2)
             if old is not None and new < old:
                 self.events.append({"t": at, "type": "new_game"})

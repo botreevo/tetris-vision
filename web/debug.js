@@ -15,7 +15,7 @@
 
 const DebugLog = (() => {
   const FORMAT = "tetris-vision-debug/1";
-  const SNAP_EVERY = 30, SNAP_GAP = 5, SNAP_MAX = 200, SNAP_QUALITY = 0.8;
+  const SNAP_EVERY = 30, SNAP_GAP = 5, SNAP_MAX = 200, SNAP_QUALITY = 0.92;
   const UNSURE_FOR = 1.5, SLOW_MS = 150, SAVE_EVERY = 10, KEEP_SESSIONS = 3;
   const STAGES = ["gray", "shift", "track", "digits", "retry", "next", "board"];
   const COLUMNS = ["t", "video_t", "worker_ms", "round_trip_ms", "capture_ms", "in_flight", "mode", "crop_pct", "quick_reads", ...STAGES.map((s) => s + "_ms"), "players"];

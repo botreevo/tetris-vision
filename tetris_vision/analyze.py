@@ -10,7 +10,7 @@ import numpy as np
 from .hud import BOTTOM, Hud, fit_huds
 from .quads import find_quads
 from .read import board_cells, read_field, rectify_board
-from .pieces import read_next, split_piece
+from .pieces import read_next, split_piece, with_piece
 from .colours import cell_features, cell_styles, palette_colours, remember
 from .refine import refine_bottom
 
@@ -61,8 +61,9 @@ def analyze(image: np.ndarray, huds: list[Hud] | None = None, cells: bool = True
         p["next"] = read_next(image, hud.box_quad("next")[0])
         if cells:
             img = rectify_board(image, hud)
-            rows, _ = board_cells(img)
-            board, piece = split_piece(rows)
+            rows, vals = board_cells(img)
+            board, piece = split_piece(rows, vals)
+            rows = with_piece(board, piece)  # less any trail the piece left
             feats = cell_features(img, rows)
             p["cells"] = rows  # everything filled, falling piece included
             p["board"] = board  # locked cells only

@@ -52,23 +52,36 @@ const gctx = grab.getContext("2d", { willReadFrequently: true });
 
 // ---------- stable values and events (see tetris_vision/video.py) ----------
 class Stable {
-  // Accepts a value once read `hold` times running; `from` is when it first appeared.
+  // Accepts a value once read `hold` times running; `from` is when it first
+  // appeared. A change the game can't make (see plausible) must also be read
+  // for DOUBT seconds running, so a misread digit doesn't become an event.
   constructor(hold = HOLD) { this.hold = hold; this.value = null; this.from = null; this.cand = null; this.count = 0; this.since = null; }
-  update(v, t) {
+  update(v, t, plausible = () => true) {
     if (v === null || v === undefined) return false;
     if (v === this.value) { this.cand = null; this.count = 0; return false; }
     if (v === this.cand) this.count++;
     else { this.cand = v; this.count = 1; this.since = t; }
-    if (this.count >= this.hold) { this.value = v; this.from = this.since; this.cand = null; this.count = 0; return true; }
+    if (this.count >= this.hold && (this.value === null || t - this.since >= DOUBT || plausible(this.value, v))) {
+      this.value = v; this.from = this.since; this.cand = null; this.count = 0; return true;
+    }
     return false;
   }
 }
+
+// Changes the game can make (see video.py): lines go up by 1-4 or back to 0
+// (a new game); the score goes up by at most a tetris at this level plus soft
+// drops, or back near 0; the level goes up by one, or anywhere in a new game.
+const DOUBT = 1.5;
+const linesOk = (old, v) => (v > old && v - old <= 4) || v === 0;
+const scoreOk = (level) => (old, v) => (v > old && v - old <= 1200 * ((level ?? 29) + 1) + 1000) || v < 1000;
+const levelOk = (lines) => (old, v) => v === old + 1 || (lines ?? 0) < 10;
 
 // Block styles: '1' white centre (T, O, I), '2' solid colour A (J, S),
 // '3' solid colour B (L, Z), '#' filled but unsure (see vision.js).
 const STYLE_OF = { T: "1", O: "1", I: "1", J: "2", S: "2", L: "3", Z: "3" };
 const VOTE_DECAY = 0.97; // per frame: old sightings of a cell fade
 const LOCK_VOTE = 20; // a piece seen locking settles its cells' style this firmly
+const CELL_HOLD = 3; // frames a cell must read filled (or empty) running before the recorded board changes
 const PALETTE_RATE = 0.1;
 const PALETTE_STEP = 6; // a recorded palette colour changes once it has drifted this far
 
@@ -83,6 +96,8 @@ class Track {
     this.piece = null; this.lastLines = null; this.scoreHist = []; this.pending = null;
     this.votes = new Map(); // r * 10 + c -> [_, v1, v2, v3] for locked cells
     this.lastPiece = null; this.lastBoard = null; this.clearSnap = null;
+    this.shown = new Map(); // r * 10 + c -> the style last shown for a locked cell
+    this.locked = null; this.flip = new Uint8Array(200); // debounced locked cells, frames each has read otherwise
     this.palette = {}; this.paletteLevel = null;
   }
   fill(ev) {
@@ -98,7 +113,7 @@ class Track {
   watchClears(t, board) {
     const full = board.flatMap((row, r) => (row.includes(".") ? [] : [r]));
     if (full.length) {
-      this.clearSnap = { t, full, board, votes: new Map([...this.votes].map(([k, v]) => [k, v.slice()])) };
+      this.clearSnap = { t, full, board, votes: new Map([...this.votes].map(([k, v]) => [k, v.slice()])), shown: new Map(this.shown) };
       return;
     }
     const snap = this.clearSnap;
@@ -115,6 +130,14 @@ class Track {
       if (!snap.full.includes(r)) moved.set(k + 10 * snap.full.filter((f) => f > r).length, v);
     }
     this.votes = moved;
+    const shown = new Map();
+    for (const [k, v] of snap.shown) {
+      const r = Math.floor(k / 10);
+      if (!snap.full.includes(r)) shown.set(k + 10 * snap.full.filter((f) => f > r).length, v);
+    }
+    this.shown = shown;
+    this.locked = board.map((row) => row.replace(/[^.]/g, "#"));
+    this.flip.fill(0);
     this.lastPiece = null;
     this.clearSnap = null;
   }
@@ -152,25 +175,42 @@ class Track {
         if (s >= "1" && s <= "3") v[+s] += 1;
         this.votes.set(k, v);
       }
+    this.debounce(p.board);
+    // A cell keeps the style it shows until another clearly outvotes it, so
+    // a close vote doesn't flicker between styles.
+    for (const [k, v] of this.votes) {
+      let best = 1;
+      for (let i = 2; i <= 3; i++) if (v[i] > v[best]) best = i;
+      const second = Math.max(...[1, 2, 3].filter((i) => i !== best).map((i) => v[i]));
+      const was = this.shown.get(k);
+      if (v[best] >= 2 && v[best] > 1.5 * (was ? v[was] : second)) this.shown.set(k, best);
+    }
+    for (const k of [...this.shown.keys()]) if (this.locked[Math.floor(k / 10)][k % 10] !== "#") this.shown.delete(k);
     if (this.level.value !== null && this.level.value !== this.paletteLevel) { this.palette = {}; this.paletteLevel = this.level.value; }
     for (const [s, rgb] of Object.entries(p.palette || {})) {
       const old = this.palette[s];
       this.palette[s] = old ? old.map((x, i) => x + (rgb[i] - x) * PALETTE_RATE) : rgb.slice();
     }
   }
+  // The locked cells, each changed only once it has read the other way
+  // CELL_HOLD frames running: sparkles from a clear and a camera's trail
+  // behind the piece come and go faster than that.
+  debounce(board) {
+    if (!this.locked) { this.locked = board.slice(); return; }
+    const out = this.locked.map((row) => [...row]);
+    for (let r = 0; r < 20; r++)
+      for (let c = 0; c < 10; c++) {
+        const k = r * 10 + c;
+        if ((board[r][c] === "#") === (out[r][c] === "#")) { this.flip[k] = 0; continue; }
+        if (++this.flip[k] >= CELL_HOLD) { out[r][c] = board[r][c] === "#" ? "#" : "."; this.flip[k] = 0; }
+      }
+    this.locked = out.map((row) => row.join(""));
+  }
   // A board ('#' rows) with each locked cell's style, '#' where unsure.
   styled(rows) {
-    return rows.map((row, r) => [...row].map((ch, c) => {
-      if (ch !== "#") return ".";
-      const v = this.votes.get(r * 10 + c);
-      if (!v) return "#";
-      let best = 1;
-      for (let i = 2; i <= 3; i++) if (v[i] > v[best]) best = i;
-      const second = Math.max(...[1, 2, 3].filter((i) => i !== best).map((i) => v[i]));
-      return v[best] >= 2 && v[best] > 1.5 * second ? String(best) : "#";
-    }).join(""));
+    return rows.map((row, r) => [...row].map((ch, c) => (ch !== "#" ? "." : String(this.shown.get(r * 10 + c) || "#"))).join(""));
   }
-  styledBoard() { return this.board.value ? this.styled(this.board.value.split("/")) : null; }
+  styledBoard() { return this.locked ? this.styled(this.locked) : null; }
   // The palette as recorded: it only moves once a colour has drifted, so the
   // recording doesn't change it every frame.
   recordedPalette() {
@@ -180,29 +220,30 @@ class Track {
     if (moved) this.recPalette = now;
     return this.recPalette || {};
   }
-  // What one analysed frame records: the settled numbers and NEXT, and this
-  // frame's board (with the smoothed styles) and falling piece.
+  // What one analysed frame records: the settled numbers and NEXT, the
+  // locked board (debounced, with the smoothed styles) and this frame's
+  // falling piece.
   frameState(p) {
     return {
       score: this.score.value, lines: this.lines.value, level: this.level.value, next: this.next.value,
-      board: p.board ? this.styled(p.board) : this.styledBoard(), piece: p.piece || null, palette: this.recordedPalette(),
+      board: this.styledBoard(), piece: p.piece || null, palette: this.recordedPalette(),
     };
   }
   update(t, p) {
     let changed = false, event = null;
-    if (this.score.update(p.score_ok ? p.score : null, t)) {
+    if (this.score.update(p.score_ok ? p.score : null, t, scoreOk(this.level.value))) {
       changed = true;
       this.scoreHist.push([this.score.from, this.score.value]);
       if (this.scoreHist.length > 64) this.scoreHist.shift();
       if (this.pending && this.fill(this.pending)) this.pending = null;
     }
     if (this.pending && t - this.pending.t > GAIN_WINDOW) this.pending = null;
-    changed = this.level.update(p.level_ok ? p.level : null, t) || changed;
+    changed = this.level.update(p.level_ok ? p.level : null, t, levelOk(this.lines.value)) || changed;
     changed = this.next.update(p.next, t) || changed;
     if (p.board) changed = this.board.update(p.board.join("/"), t) || changed;
     this.colours(t, p);
     this.piece = p.piece || null;
-    if (this.lines.update(p.lines_ok ? p.lines : null, t)) {
+    if (this.lines.update(p.lines_ok ? p.lines : null, t, linesOk)) {
       changed = true;
       const now = this.lines.value, was = this.lastLines, at = this.lines.from;
       if (was !== null && now < was) event = { t: at, type: "new_game" };

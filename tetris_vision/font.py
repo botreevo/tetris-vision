@@ -3,8 +3,8 @@
 The font is close to the NES Tetris one, but zero has a thick slash and the
 bars of 4, 5 and 6 sit at different heights. Shapes were measured from 720p
 footage, where one font pixel is about 1.25 image pixels; '+' marks pixels
-that footage could not resolve (rendered half-lit). 2 and 7 were checked
-against fewer samples, and 9 is unconfirmed.
+that footage could not resolve (rendered half-lit). 2, 7 and 9 were checked
+against fewer samples (9 against two, from a laptop camera).
 
 Each glyph is 7x7 font pixels in an 8x8 tile (one blank column on the right
 and one blank row below). Templates are rendered at `scale` samples per font
@@ -26,8 +26,7 @@ GLYPHS = {
     "6": ["..####.", ".##....", "######.", "##...##", "##...##", "##...##", ".#####."],
     "7": ["#######", "##...##", "....##.", "...##..", "..##...", "..##...", "..##..."],
     "8": [".#####.", "##...##", "##...##", ".#####.", "##...##", "##...##", ".#####."],
-    # 9 has not been seen yet; drawn as 6 turned upside down.
-    "9": [".#####.", "##...##", "##...##", "##...##", ".######", "....##.", ".####.."],
+    "9": [".#####.", "##...##", "##...##", ".######", ".....##", "##...##", ".#####."],
 }
 
 DIGITS = "0123456789"

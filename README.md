@@ -35,7 +35,7 @@ As JSON:
 }
 ```
 
-There is an entry for every analysed frame with a board in it, about 30 a second. `board` and `piece` are that frame's locked board and falling piece. Score, lines, level and NEXT are the settled values: a value settles after it reads the same 3 frames running, and only confident digit reads count. Times are seconds from the start of the recording, taken from when a change first appeared on screen. `score_gain` is `null` when no score change was seen within 2 seconds of the clear.
+There is an entry for every analysed frame with a board in it, about 30 a second. `board` is the locked board (each cell debounced over 3 frames) and `piece` is that frame's falling piece. Score, lines, level and NEXT are the settled values: a value settles after it reads the same 3 frames running, and only confident digit reads count. Times are seconds from the start of the recording, taken from when a change first appeared on screen. `score_gain` is `null` when no score change was seen within 2 seconds of the clear.
 
 `board` cells are `.` empty or a block style: `1` white centre (T, O, I), `2` solid colour A (J, S), `3` solid colour B (L, Z), or `#` filled with the style unsure. `palette` is each style's colour as the camera saw it (style 1's is its white centre; its rim is colour A). Styles are smoothed per cell over frames, and a piece seen landing gives its cells their style from its type. Treat them as approximate: a wrong style never changes filled or empty. Version 1 recordings (`#` cells, no palette) still open.
 
@@ -145,13 +145,12 @@ Run it (after `sh tests/fetch_fixtures.sh`): `python tests/eval_synth.py --n 60 
 - **One real frame.** Everything is calibrated on one versus frame at level 12, so these are untested:
   - single-player layout,
   - other level colours,
-  - 9 in the font (drawn as an upside-down 6),
   - real moiré and glare.
 
   More captures are the next step.
-- **3 vs 8 and 0 vs 8** are the usual misreads when blurry. Check `score_ok`; in video, a value only changes after it holds for 3 samples.
+- **3, 5, 8 and 9** are the usual misreads when blurry; at 720p from across a room a font pixel is about one camera pixel. Check `score_ok`. In video, a value only changes after it holds for 3 samples, and a change the game can't make (lines jumping by more than 4, the score going down or up by more than a tetris) must hold for 1.5 seconds. The 9 shape comes from two laptop-camera samples.
 - **Colours** are checked on two levels' palettes only (12 and 2).
-- **Occupancy** is brightness-only, so it is a stand-in for the downstream board model. The falling piece is split off as the topmost unsupported tetromino. A piece touching the stack from the side merges into it and stays in `board`.
+- **Occupancy** is brightness-only, so it is a stand-in for the downstream board model. The falling piece is split off as the topmost unsupported tetromino. Cameras that blend frames leave a fading copy of the piece where it just was; a 5-8 cell blob that is a tetromino plus such a copy above or beside it gives the piece, and the copy is dropped. A piece touching the stack from the side merges into it and stays in `board`. In the web app the recorded board changes a cell only after it reads the other way 3 frames running.
 - **Score gain per clear** assumes score and lines settle in the same samples.
 
 Not affiliated with the makers of Tetris Effect: Connected. Tetris is a trademark of The Tetris Company.
