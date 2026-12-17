@@ -1052,8 +1052,15 @@
       rows.push(s);
     }
     rows.vals = vals;
+    // Cells too close to the threshold to call: within UNSURE of the gap
+    // between typical empty and filled brightness.
+    const lo = median(vals.filter((v) => v <= thr)), hiVals = vals.filter((v) => v > thr);
+    const hi = hiVals.length ? median(hiVals) : thr + 60;
+    rows.unsure = [];
+    vals.forEach((v, k) => { if (Math.abs(v - thr) < UNSURE * (hi - lo)) rows.unsure.push(Math.floor(k / GRID_W) * 10 + (k % GRID_W)); });
     return rows;
   }
+  const UNSURE = 0.15;
 
   // ---------- block styles (see colours.py) ----------
   // Each filled cell is '1' white centre (T, O, I), '2' solid colour A
@@ -1506,8 +1513,13 @@
       t0 = performance.now();
       if (opts.cells !== false) {
         const corners = boardCorners(hud);
-        const [board, piece] = splitPiece(boardCellsAt(rgba, corners));
+        const seen = boardCellsAt(rgba, corners);
+        const [board, piece] = splitPiece(seen);
         const rows = withPiece(board, piece); // less any trail the piece left
+        // Cells vision can't call: near the threshold, or a trail just dropped.
+        const unsure = new Set(seen.unsure);
+        seen.forEach((row, r) => [...row].forEach((v, c) => { if (v !== rows[r][c]) unsure.add(r * 10 + c); }));
+        p.unsure = [...unsure].sort((a, b) => a - b);
         const feats = boardFeatures(rgba, corners, rows);
         p.cells = rows;
         p.board = board;

@@ -84,75 +84,100 @@
     return fits;
   }
 
-  function extract(rec, player = 0) {
-    const sequences = [];
-    let seq = null; // the sequence being built
-    let board = null; // its current board (as explained, not as seen)
-    let shown = null, flip = new Uint8Array(200); // debounced locked cells
-    let stillSince = null, stillBoard = null; // for starting a sequence
-    let lostSince = null, lostIdx = 0; // when (and at which entry) the seen board stopped matching `board`
-    let hint = null, hintT = null; // the piece last seen falling
-    let last = null; // last debounced board we looked at
-    let tried = null; // stillSince of the last board we tried to explain
-    for (let i = 0; i < rec.count; i++) {
-      const t = rec.times[i];
-      const p = rec.entry(i).players[player];
-      if (!p || !p.board) continue;
-      if (p.piece) { hint = p.piece; hintT = t; }
-      const raw = toBits(p.board);
-      if (!shown) shown = raw.slice();
+  // Follows one player's boards frame by frame. push({ t, board, unsure,
+  // piece }) returns the board to show: while a sequence holds, the board
+  // its placements explain, so vision noise can't change it; otherwise the
+  // seen board, debounced. `unsure` lists cells (r * 10 + c) vision couldn't
+  // call; they keep their last value. When the seen board stops matching
+  // and nothing explains it for LOST seconds, the sequence ends and the
+  // frames since it stopped matching are gone through again to start the
+  // next one. (A shorter wait for big changes broke chains at tetrises.)
+  class Follow {
+    constructor() { this.sequences = []; this.reset(); }
+    reset() {
+      this.seq = null; // the sequence being built
+      this.board = null; // its current board (as explained, not as seen)
+      this.shown = null; this.flip = new Uint8Array(200); // debounced seen cells
+      this.last = null; this.stillSince = null; this.stillBoard = null;
+      this.lostSince = null; this.buf = []; // frames since the board stopped matching
+      this.hint = null; this.hintT = null; // the piece last seen falling
+      this.tried = null; // stillSince of the last board we tried to explain
+    }
+    push(f) {
+      this.step(f);
+      return this.seq ? toRows(this.board) : this.shown ? toRows(this.shown) : f.board;
+    }
+    step(f) {
+      const t = f.t;
+      if (this.lostSince !== null) this.buf.push(f);
+      if (f.piece) { this.hint = f.piece; this.hintT = t; }
+      const raw = toBits(f.board), unsure = new Set(f.unsure || []);
+      if (!this.shown) this.shown = raw.slice();
       else
         for (let k = 0; k < 200; k++) {
-          if (raw[k] === shown[k]) { flip[k] = 0; continue; }
-          if (++flip[k] >= HOLD) { shown[k] = raw[k]; flip[k] = 0; }
+          if (raw[k] === this.shown[k] || unsure.has(k)) { this.flip[k] = 0; continue; }
+          if (++this.flip[k] >= HOLD) { this.shown[k] = raw[k]; this.flip[k] = 0; }
         }
-      const changed = !last || diff(last, shown) > 0;
-      last = shown.slice();
-      if (changed) { stillSince = t; stillBoard = shown.slice(); }
+      const shown = this.shown;
+      const changed = !this.last || diff(this.last, shown) > 0;
+      this.last = shown.slice();
+      if (changed) { this.stillSince = t; this.stillBoard = shown.slice(); }
 
-      if (seq) {
-        const d = diff(board, shown);
-        if (d === 0) { lostSince = null; continue; }
+      if (this.seq) {
+        const d = diff(this.board, shown);
+        if (d === 0) { this.found(); return; }
         // Look at a changed board once it has held still: a locking piece's
         // cells settle a frame or two apart.
-        if (t - stillSince >= SETTLE && tried !== stillSince) {
-          tried = stillSince;
-          const fits = explain(board, shown, hint && t - hintT < 3 ? hint : null);
+        if (t - this.stillSince >= SETTLE && this.tried !== this.stillSince) {
+          this.tried = this.stillSince;
+          const hint = this.hint && t - this.hintT < 3 ? this.hint : null;
+          const fits = explain(this.board, shown, hint);
           if (fits.length && fits[0].d < d) {
-            const f = fits[0];
-            const pl = { t: stillSince, type: f.type, cells: f.cells, lines: f.lines };
-            if (f.d) pl.mismatch = f.d;
-            if (fits.length > 1 && fits[1].d === f.d && fits[1].miss === f.miss) pl.ambiguous = true;
-            seq.placements.push(pl);
-            board = f.after;
-            lostSince = null;
-            hint = null;
-            continue;
+            const fit = fits[0];
+            const pl = { t: this.stillSince, type: fit.type, cells: fit.cells, lines: fit.lines };
+            if (fit.d) pl.mismatch = fit.d;
+            if (fits.length > 1 && fits[1].d === fit.d && fits[1].miss === fit.miss) pl.ambiguous = true;
+            this.seq.placements.push(pl);
+            this.board = fit.after;
+            this.hint = null;
+            this.found();
+            return;
           }
-          if (d <= 1) { lostSince = null; continue; } // a stray cell
+          if (d <= 1) { this.found(); return; } // a stray cell
         }
-        if (lostSince === null) { lostSince = t; lostIdx = i; }
-        if (t - lostSince < LOST) continue;
-        // Lost: close this sequence, go back to where the board stopped
-        // matching, and start again from the first board that holds still
-        // after that (a new game's first pieces would otherwise be missed).
-        seq.end = lostSince;
-        seq = null;
-        i = lostIdx - 1;
-        shown = null; last = null; stillBoard = null; stillSince = null; flip.fill(0); hint = null; tried = null;
-        continue;
+        if (this.lostSince === null) { this.lostSince = t; this.buf = [f]; }
+        if (t - this.lostSince < LOST) return;
+        // Lost: close this sequence and go through the frames since the board
+        // stopped matching again, starting from the first that holds still
+        // (a new game's first pieces would otherwise be missed).
+        this.seq.end = this.lostSince;
+        const frames = this.buf;
+        this.reset();
+        for (const g of frames) this.step(g);
+        return;
       }
-      if (!seq && stillBoard && t - stillSince >= STILL) {
-        seq = { start: stillSince, board: toRows(stillBoard), placements: [] };
-        sequences.push(seq);
-        board = stillBoard.slice();
-        lostSince = null;
+      if (this.stillBoard && t - this.stillSince >= STILL) {
+        this.seq = { start: this.stillSince, board: toRows(this.stillBoard), placements: [] };
+        this.sequences.push(this.seq);
+        this.board = this.stillBoard.slice();
+        this.found();
       }
     }
-    if (seq) seq.end = rec.count ? rec.times[rec.count - 1] : 0;
-    for (const s of sequences) {
-      s.lines = s.placements.reduce((n, p) => n + p.lines, 0);
+    found() { this.lostSince = null; this.buf = []; }
+    finish(end) {
+      if (this.seq && this.seq.end === undefined) this.seq.end = end;
+      for (const s of this.sequences) s.lines = s.placements.reduce((n, p) => n + p.lines, 0);
+      return this.sequences;
     }
+  }
+
+  function extract(rec, player = 0) {
+    const follow = new Follow();
+    for (let i = 0; i < rec.count; i++) {
+      const p = rec.entry(i).players[player];
+      if (p && p.board) follow.push({ t: rec.times[i], board: p.board, piece: p.piece });
+    }
+    const sequences = follow.finish(rec.count ? rec.times[rec.count - 1] : 0);
     const placed = sequences.reduce((n, s) => n + s.placements.length, 0);
     return { player, sequences, placements: placed };
   }
@@ -171,5 +196,5 @@
     return out;
   }
 
-  return { extract, boards, count };
+  return { extract, boards, count, Follow };
 });

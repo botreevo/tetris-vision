@@ -81,7 +81,6 @@ const levelOk = (lines) => (old, v) => v === old + 1 || (lines ?? 0) < 10;
 const STYLE_OF = { T: "1", O: "1", I: "1", J: "2", S: "2", L: "3", Z: "3" };
 const VOTE_DECAY = 0.97; // per frame: old sightings of a cell fade
 const LOCK_VOTE = 20; // a piece seen locking settles its cells' style this firmly
-const CELL_HOLD = 3; // frames a cell must read filled (or empty) running before the recorded board changes
 const PALETTE_RATE = 0.1;
 const PALETTE_STEP = 6; // a recorded palette colour changes once it has drifted this far
 
@@ -97,7 +96,10 @@ class Track {
     this.votes = new Map(); // r * 10 + c -> [_, v1, v2, v3] for locked cells
     this.lastPiece = null; this.lastBoard = null; this.clearSnap = null;
     this.shown = new Map(); // r * 10 + c -> the style last shown for a locked cell
-    this.locked = null; this.flip = new Uint8Array(200); // debounced locked cells, frames each has read otherwise
+    // The locked board as recorded: it changes only by a piece landing (and
+    // the lines it clears), unless vision clearly shows another board for a
+    // while (see placements.js), so unsure or noisy reads don't change it.
+    this.locked = null; this.follow = new TVPlacements.Follow();
     this.palette = {}; this.paletteLevel = null;
   }
   fill(ev) {
@@ -136,8 +138,6 @@ class Track {
       if (!snap.full.includes(r)) shown.set(k + 10 * snap.full.filter((f) => f > r).length, v);
     }
     this.shown = shown;
-    this.locked = board.map((row) => row.replace(/[^.]/g, "#"));
-    this.flip.fill(0);
     this.lastPiece = null;
     this.clearSnap = null;
   }
@@ -175,7 +175,7 @@ class Track {
         if (s >= "1" && s <= "3") v[+s] += 1;
         this.votes.set(k, v);
       }
-    this.debounce(p.board);
+    this.locked = this.follow.push({ t, board: p.board, unsure: p.unsure, piece: p.piece });
     // A cell keeps the style it shows until another clearly outvotes it, so
     // a close vote doesn't flicker between styles.
     for (const [k, v] of this.votes) {
@@ -192,20 +192,6 @@ class Track {
       this.palette[s] = old ? old.map((x, i) => x + (rgb[i] - x) * PALETTE_RATE) : rgb.slice();
     }
   }
-  // The locked cells, each changed only once it has read the other way
-  // CELL_HOLD frames running: sparkles from a clear and a camera's trail
-  // behind the piece come and go faster than that.
-  debounce(board) {
-    if (!this.locked) { this.locked = board.slice(); return; }
-    const out = this.locked.map((row) => [...row]);
-    for (let r = 0; r < 20; r++)
-      for (let c = 0; c < 10; c++) {
-        const k = r * 10 + c;
-        if ((board[r][c] === "#") === (out[r][c] === "#")) { this.flip[k] = 0; continue; }
-        if (++this.flip[k] >= CELL_HOLD) { out[r][c] = board[r][c] === "#" ? "#" : "."; this.flip[k] = 0; }
-      }
-    this.locked = out.map((row) => row.join(""));
-  }
   // A board ('#' rows) with each locked cell's style, '#' where unsure.
   styled(rows) {
     return rows.map((row, r) => [...row].map((ch, c) => (ch !== "#" ? "." : String(this.shown.get(r * 10 + c) || "#"))).join(""));
@@ -221,7 +207,7 @@ class Track {
     return this.recPalette || {};
   }
   // What one analysed frame records: the settled numbers and NEXT, the
-  // locked board (debounced, with the smoothed styles) and this frame's
+  // locked board (kept consistent with the pieces placed, with the smoothed styles) and this frame's
   // falling piece.
   frameState(p) {
     return {
