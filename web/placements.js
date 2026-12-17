@@ -61,8 +61,7 @@
 
   // The placements of one piece on `from` that best explain `seen`: each
   // piece must sit on the floor or the stack (pieces lock when they land),
-  // after which full rows clear. Returns the best fits, fewest mismatched
-  // cells first.
+  // after which full rows clear. Returns the best fits, cheapest first.
   function explain(from, seen, hint) {
     const fits = [];
     for (const s of SHAPES)
@@ -76,12 +75,26 @@
           const [after, lines] = clearRows(b);
           const d = diff(after, seen);
           if (d > SLACK) continue;
-          // Prefer the piece that was last seen falling, then fewer misses.
-          const miss = hint && hint.type !== s.type ? 1 : 0;
-          fits.push({ type: s.type, cells, lines, after, d, miss });
+          // The piece last seen falling is good evidence: a different type
+          // costs as much as two mismatched cells, and landing somewhere
+          // other than straight below where it was seen costs one.
+          const miss = hint ? (hint.type !== s.type ? 2 : below(hint.cells, cells) ? 0 : 1) : 0;
+          fits.push({ type: s.type, cells, lines, after, d, miss, cost: d + miss });
         }
-    fits.sort((a, b) => a.d - b.d || a.miss - b.miss);
+    fits.sort((a, b) => a.cost - b.cost || a.d - b.d);
     return fits;
+  }
+
+  // Whether `cells` are `seen` moved straight down (0 or more rows).
+  function below(seen, cells) {
+    const key = (cs) => cs.map(([r, c]) => r * W + c).sort((a, b) => a - b).join();
+    const want = key(cells);
+    for (let k = 0; k < H; k++) {
+      const moved = seen.map(([r, c]) => [r + k, c]);
+      if (moved.some(([r]) => r >= H)) return false;
+      if (key(moved) === want) return true;
+    }
+    return false;
   }
 
   // Follows one player's boards frame by frame. push({ t, board, unsure,
@@ -109,6 +122,8 @@
       this.step(f);
       return this.seq ? toRows(this.board) : this.shown ? toRows(this.shown) : f.board;
     }
+    // The board as seen: debounced, unsure cells held.
+    seen() { return this.shown ? toRows(this.shown) : null; }
     step(f) {
       const t = f.t;
       if (this.lostSince !== null) this.buf.push(f);
@@ -138,7 +153,7 @@
             const fit = fits[0];
             const pl = { t: this.stillSince, type: fit.type, cells: fit.cells, lines: fit.lines };
             if (fit.d) pl.mismatch = fit.d;
-            if (fits.length > 1 && fits[1].d === fit.d && fits[1].miss === fit.miss) pl.ambiguous = true;
+            if (fits.length > 1 && fits[1].cost === fit.cost && fits[1].d === fit.d) pl.ambiguous = true;
             this.seq.placements.push(pl);
             if (this.onPlace) this.onPlace(pl);
             this.board = fit.after;
@@ -199,5 +214,19 @@
     return out;
   }
 
-  return { extract, boards, count, Follow };
+  // For showing a recording: [t, board rows] from each sequence's start and
+  // each placement, in time order, plus [t, null] where a sequence ends (show
+  // the recorded board there).
+  function timeline(result) {
+    const out = [];
+    for (const s of result.sequences) {
+      const bs = boards(s);
+      out.push([s.start, bs[0]]);
+      s.placements.forEach((p, i) => out.push([p.t, bs[i + 1]]));
+      out.push([s.end, null]);
+    }
+    return out.sort((a, b) => a[0] - b[0]);
+  }
+
+  return { extract, boards, timeline, count, Follow };
 });

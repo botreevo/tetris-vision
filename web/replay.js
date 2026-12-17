@@ -64,7 +64,7 @@ const Replay = (() => {
   const CELL = 16, BOARD_W = 10 * CELL, BOARD_H = 20 * CELL, INFO_W = 120, GAP = 24;
   // rec: an opened recording (TVRecording.open), read an entry at a time, so
   // an hour-long one doesn't have to be held as objects.
-  let rec = null, t = 0, playing = false, last = 0, end = 0, name = "recording", placed = [];
+  let rec = null, t = 0, playing = false, last = 0, end = 0, name = "recording", placed = [], timelines = [];
   const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}.${Math.floor((s % 1) * 10)}`;
   const CLEARS = ["", "single", "double", "triple", "tetris"];
 
@@ -73,6 +73,19 @@ const Replay = (() => {
     let lo = 0, hi = rec.count - 1, best = -1;
     while (lo <= hi) { const m = (lo + hi) >> 1; if (rec.times[m] <= time + 1e-9) { best = m; lo = m + 1; } else hi = m - 1; }
     return best;
+  }
+
+  // The board the placements explain at time t (placements.js), styled from
+  // the recorded board where it has that cell; the recorded board as seen
+  // where no sequence holds, or with "as seen" ticked.
+  function shownBoard(k, recorded) {
+    const tl = timelines[k];
+    if (!tl || !recorded || $("rp-seen").checked) return recorded;
+    let lo = 0, hi = tl.length - 1, at = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (tl[m][0] <= t + 1e-9) { at = m; lo = m + 1; } else hi = m - 1; }
+    const model = at >= 0 ? tl[at][1] : null;
+    if (!model) return recorded;
+    return model.map((row, r) => [...row].map((ch, c) => (ch === "." ? "." : recorded[r][c] !== "." ? recorded[r][c] : "#")).join(""));
   }
 
   function render() {
@@ -85,7 +98,7 @@ const Replay = (() => {
     ctx.fillStyle = "#111317"; ctx.fillRect(0, 0, w, h);
     players.forEach((p, k) => {
       const x = k * (BOARD_W + INFO_W + GAP);
-      BoardArt.draw(ctx, x, 0, CELL, p ? p.board : null, p && p.palette, p && p.piece);
+      BoardArt.draw(ctx, x, 0, CELL, p ? shownBoard(k, p.board) : null, p && p.palette, p && p.piece);
       const ix = x + BOARD_W + 12;
       ctx.fillStyle = "#9aa0a6"; ctx.font = "12px system-ui, sans-serif";
       const rows = [["Player", String(k + 1)], ["Score", p && p.score !== null ? String(p.score) : "?"], ["Lines", p && p.lines !== null ? String(p.lines) : "?"], ["Level", p && p.level !== null ? String(p.level) : "?"]];
@@ -175,6 +188,7 @@ const Replay = (() => {
     $("replay").hidden = false;
     const mins = end / 60;
     placed = placementsOf(rec);
+    timelines = placed.map((p) => TVPlacements.timeline(p));
     const pieces = placed.map((p) => `${p.placements} pieces placed in ${p.sequences.length} sequence${p.sequences.length === 1 ? "" : "s"}`).join(" and ");
     $("rp-info").textContent = `${rec.count} frames (${mins >= 1 ? `${mins.toFixed(1)} min` : `${Math.round(end)} s`}, ${Math.ceil(rec.bytes.length / 1024)} KB), ${rec.events.filter((e) => e.type === "clear").length} clears` +
       (pieces ? `; ${pieces}` : "") + (started ? `; recorded ${new Date(started).toLocaleString()}` : "");
@@ -188,6 +202,7 @@ const Replay = (() => {
   $("rp-play").onclick = () => setPlaying(!playing);
   $("rp-seek").oninput = (e) => { t = (e.target.value / 1000) * end; render(); };
   $("rp-close").onclick = close;
+  $("rp-seen").onchange = () => render();
   $("rp-json").onclick = () => save(jsonBlobParts(), "json", "application/json");
   $("rp-tvr").onclick = () => save([rec.bytes], "tvr", "application/octet-stream");
   $("rp-pieces").onclick = () => save([JSON.stringify({ format: "tetris-vision-placements/1", started: rec.meta.started, players: placed }, null, 1)], "placements.json", "application/json");

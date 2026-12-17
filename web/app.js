@@ -104,10 +104,13 @@ class Track {
     this.votes = new Map(); // r * 10 + c -> [_, v1, v2, v3] for locked cells
     this.lastPiece = null; this.lastBoard = null; this.clearSnap = null;
     this.shown = new Map(); // r * 10 + c -> the style last shown for a locked cell
-    // The locked board as recorded: it changes only by a piece landing (and
-    // the lines it clears), unless vision clearly shows another board for a
-    // while (see placements.js), so unsure or noisy reads don't change it.
-    this.locked = null; this.follow = new TVPlacements.Follow((pl) => this.placed.push(pl));
+    // The locked board as the placements explain it (see placements.js): it
+    // changes only by a piece landing and the lines it clears, unless vision
+    // clearly shows another board for a while. Clears come from it and the
+    // live view shows it. Recordings keep the board as seen (seenBoard:
+    // debounced, unsure cells held), so a wrong guess here is never baked
+    // in; replay works the placements out again.
+    this.locked = null; this.seenBoard = null; this.follow = new TVPlacements.Follow((pl) => this.placed.push(pl));
     this.palette = {}; this.paletteLevel = null;
   }
   fill(ev) {
@@ -185,6 +188,7 @@ class Track {
         this.votes.set(k, v);
       }
     this.locked = this.follow.push({ t, board: p.board, unsure: p.unsure, piece: p.piece });
+    this.seenBoard = this.follow.seen();
     // A cell keeps the style it shows until another clearly outvotes it, so
     // a close vote doesn't flicker between styles.
     for (const [k, v] of this.votes) {
@@ -194,7 +198,8 @@ class Track {
       const was = this.shown.get(k);
       if (v[best] >= 2 && v[best] > 1.5 * (was ? v[was] : second)) this.shown.set(k, best);
     }
-    for (const k of [...this.shown.keys()]) if (this.locked[Math.floor(k / 10)][k % 10] !== "#") this.shown.delete(k);
+    const filled = (b, k) => b && b[Math.floor(k / 10)][k % 10] === "#";
+    for (const k of [...this.shown.keys()]) if (!filled(this.locked, k) && !filled(this.seenBoard, k)) this.shown.delete(k);
     if (this.level.value !== null && this.level.value !== this.paletteLevel) { this.palette = {}; this.paletteLevel = this.level.value; }
     for (const [s, rgb] of Object.entries(p.palette || {})) {
       const old = this.palette[s];
@@ -216,12 +221,12 @@ class Track {
     return this.recPalette || {};
   }
   // What one analysed frame records: the settled numbers and NEXT, the
-  // locked board (kept consistent with the pieces placed, with the smoothed styles) and this frame's
-  // falling piece.
+  // locked board as seen (with the smoothed styles) and this frame's falling
+  // piece.
   frameState(p) {
     return {
       score: this.score.value, lines: this.total ?? this.lines.value, level: this.level.value, next: this.next.value,
-      board: this.styledBoard(), piece: p.piece || null, palette: this.recordedPalette(),
+      board: this.seenBoard ? this.styled(this.seenBoard) : null, piece: p.piece || null, palette: this.recordedPalette(),
     };
   }
   update(t, p) {
