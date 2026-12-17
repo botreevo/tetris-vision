@@ -1,6 +1,6 @@
 /* Drawing boards in their colours, and replaying a recording (see recording.js).
  *   BoardArt.draw(ctx, x, y, cell, board, palette, piece)
- *   Replay.open(doc)   show the replay view for a recording document
+ *   Replay.open(rec)   show the replay view for a recording (TVRecording.open)
  */
 "use strict";
 
@@ -62,21 +62,23 @@ const BoardArt = (() => {
 const Replay = (() => {
   const $ = (id) => document.getElementById(id);
   const CELL = 16, BOARD_W = 10 * CELL, BOARD_H = 20 * CELL, INFO_W = 120, GAP = 24;
-  let doc = null, t = 0, playing = false, last = 0, end = 0, name = "recording";
+  // rec: an opened recording (TVRecording.open), read an entry at a time, so
+  // an hour-long one doesn't have to be held as objects.
+  let rec = null, t = 0, playing = false, last = 0, end = 0, name = "recording";
   const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}.${Math.floor((s % 1) * 10)}`;
   const CLEARS = ["", "single", "double", "triple", "tetris"];
 
   function entryAt(time) {
     // The last entry at or before `time` (entries are in time order).
-    let lo = 0, hi = doc.entries.length - 1, best = -1;
-    while (lo <= hi) { const m = (lo + hi) >> 1; if (doc.entries[m].t <= time + 1e-9) { best = m; lo = m + 1; } else hi = m - 1; }
+    let lo = 0, hi = rec.count - 1, best = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (rec.times[m] <= time + 1e-9) { best = m; lo = m + 1; } else hi = m - 1; }
     return best;
   }
 
   function render() {
     const view = $("rp-view"), ctx = view.getContext("2d");
     const i = entryAt(t);
-    const players = i >= 0 ? doc.entries[i].players : doc.entries.length ? doc.entries[0].players.map(() => null) : [];
+    const players = i >= 0 ? rec.entry(i).players : rec.count ? rec.entry(0).players.map(() => null) : [];
     const n = Math.max(1, players.length);
     const w = n * (BOARD_W + INFO_W) + (n - 1) * GAP, h = BOARD_H;
     if (view.width !== w || view.height !== h) { view.width = w; view.height = h; }
@@ -94,7 +96,7 @@ const Replay = (() => {
       ctx.fillStyle = "#9aa0a6"; ctx.fillText("Next", ix, 16 + 4 * 36);
       if (p && p.next) BoardArt.drawPiece(ctx, ix, 24 + 4 * 36, 12, p.next, p.palette);
       // The last clear this player made, up to now.
-      const ev = doc.events.filter((e) => e.player === k + 1 && e.t <= t).pop();
+      const ev = rec.events.filter((e) => e.player === k + 1 && e.t <= t).pop();
       if (ev) {
         ctx.fillStyle = "#9aa0a6"; ctx.fillText(ev.type === "clear" ? `${CLEARS[ev.lines] || ev.lines + " lines"}` : "new game", ix, 16 + 6 * 36);
         if (ev.type === "clear" && ev.score_gain !== null) { ctx.fillStyle = "#e8e8e8"; ctx.fillText(`${ev.score_gain >= 0 ? "+" : ""}${ev.score_gain}`, ix, 32 + 6 * 36); }
@@ -120,35 +122,47 @@ const Replay = (() => {
     if (on) { if (t >= end) t = 0; last = performance.now(); requestAnimationFrame(frame); }
   }
 
-  function save(bytes, ext, type) {
+  function save(parts, ext, type) {
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([bytes], { type }));
+    a.href = URL.createObjectURL(new Blob(parts, { type }));
     a.download = `${name}.${ext}`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
-  function open(d, fileName) {
-    doc = d;
-    name = (fileName || `tetris-${(d.started || "recording").replace(/[:.]/g, "-")}`).replace(/\.(tvr|json)$/i, "");
-    end = Math.max(0, ...doc.entries.map((e) => e.t), ...doc.events.map((e) => e.t));
-    t = doc.entries.length ? doc.entries[0].t : 0;
+  // The JSON, in pieces of about 1 MB (an hour is ~100 MB of it).
+  function jsonBlobParts() {
+    const out = [];
+    let buf = [], size = 0;
+    for (const part of TVRecording.jsonParts(rec)) {
+      buf.push(part); size += part.length;
+      if (size > 1 << 20) { out.push(buf.join("")); buf = []; size = 0; }
+    }
+    out.push(buf.join(""));
+    return out;
+  }
+
+  function open(r, fileName) {
+    rec = r;
+    const started = rec.meta.started;
+    name = (fileName || `tetris-${(started || "recording").replace(/[:.]/g, "-")}`).replace(/\.(tvr|json)$/i, "");
+    end = Math.max(0, rec.count ? rec.times[rec.count - 1] : 0, ...rec.events.map((e) => e.t));
+    t = rec.count ? rec.times[0] : 0;
     $("replay").hidden = false;
-    $("rp-info").textContent = `${doc.entries.length} states, ${doc.events.filter((e) => e.type === "clear").length} clears` + (d.started ? `, recorded ${new Date(d.started).toLocaleString()}` : "");
+    const mins = end / 60;
+    $("rp-info").textContent = `${rec.count} frames (${mins >= 1 ? `${mins.toFixed(1)} min` : `${Math.round(end)} s`}, ${Math.ceil(rec.bytes.length / 1024)} KB), ${rec.events.filter((e) => e.type === "clear").length} clears` + (started ? `, recorded ${new Date(started).toLocaleString()}` : "");
     setPlaying(false);
     render();
     $("replay").scrollIntoView({ block: "nearest" });
   }
 
-  function close() { setPlaying(false); doc = null; $("replay").hidden = true; }
+  function close() { setPlaying(false); rec = null; $("replay").hidden = true; }
 
   $("rp-play").onclick = () => setPlaying(!playing);
   $("rp-seek").oninput = (e) => { t = (e.target.value / 1000) * end; render(); };
   $("rp-close").onclick = close;
-  $("rp-json").onclick = () => save(JSON.stringify(doc), "json", "application/json");
-  $("rp-tvr").onclick = () => {
-    try { save(TVRecording.encode(doc), "tvr", "application/octet-stream"); } catch (e) { $("rp-info").textContent = `Couldn't save as binary: ${e.message}`; }
-  };
+  $("rp-json").onclick = () => save(jsonBlobParts(), "json", "application/json");
+  $("rp-tvr").onclick = () => save([rec.bytes], "tvr", "application/octet-stream");
 
-  return { open, close, render, get doc() { return doc; }, seek(s) { t = s; render(); } };
+  return { open, close, render, get rec() { return rec; }, seek(s) { t = s; render(); } };
 })();

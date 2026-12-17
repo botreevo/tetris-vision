@@ -552,14 +552,14 @@ $("download").onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
-$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.decode(recordingBytes(lastRecording))); };
+$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.open(recordingBytes(lastRecording))); };
 
 $("open-rec").onchange = async (e) => {
   const f = e.target.files[0];
   e.target.value = "";
   if (!f) return;
   try {
-    Replay.open(TVRecording.read(new Uint8Array(await f.arrayBuffer())), f.name);
+    Replay.open(TVRecording.openAny(new Uint8Array(await f.arrayBuffer())), f.name);
     $("status").textContent = `Opened ${f.name}.`;
   } catch (err) {
     $("status").textContent = `Couldn't open ${f.name}: ${err.message}`;

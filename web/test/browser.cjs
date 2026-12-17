@@ -49,7 +49,7 @@ const TVR = require("../recording.js");
     await page.click("#rp-close");
     await page.setInputFiles("#open-rec", f);
     await page.waitForSelector("#replay:not([hidden])");
-    const n = await page.evaluate(() => Replay.doc.entries.length);
+    const n = await page.evaluate(() => Replay.rec.count);
     assert.strictEqual(n, rec.entries.length, "reopened " + f);
   }
   console.log("replay, JSON conversion and reopening ok");

@@ -6,6 +6,9 @@
  *   TVRecording.read(bytes) -> doc           either form, by its first bytes
  *   TVRecording.stream()                     build the binary form an entry
  *                                            at a time (see stream)
+ *   TVRecording.open(bytes) -> rec           read entries on demand (see open):
+ *                                            for long recordings
+ *   TVRecording.jsonParts(rec)               the JSON text in pieces
  *
  * The JSON document ("format": "tetris-vision/2"):
  *   {format, started, source, frames,
@@ -220,40 +223,58 @@
     return bytes[3] === 2 || bytes[3] === 3 ? bytes[3] : 0;
   }
 
-  function decode(bytes) {
-    const r = new Reader(bytes);
+  // One entry's players, read on from the previous entry's (prev, updated).
+  function readPlayers(r, prev) {
+    const players = [];
+    for (let np = r.uint(), i = 0; i < np; i++) {
+      const q = prev[i] || normPlayer({ board: EMPTY });
+      const p = normPlayer(q);
+      const mask = r.byte();
+      if (mask & 1) { const v = r.zz() + (q.score === null ? 0 : q.score + 1); p.score = v === 0 ? null : v - 1; }
+      if (mask & 2) p.lines = r.opt();
+      if (mask & 4) p.level = r.opt();
+      if (mask & 8) { const c = r.byte(); p.next = c ? PIECES[c] : null; }
+      if (mask & 16) p.board = readBoard(r, q.board);
+      if (mask & 32) {
+        const c = r.byte();
+        p.piece = c ? { type: PIECES[c], cells: [0, 1, 2, 3].map(() => { const v = r.byte(); return [Math.floor(v / 10), v % 10]; }) } : null;
+      }
+      if (mask & 64) {
+        const m = r.byte();
+        p.palette = {};
+        STYLES.forEach((s, j) => { if (m & (1 << j)) p.palette[s] = [r.byte(), r.byte(), r.byte()]; });
+      }
+      prev[i] = p;
+      players.push(p);
+    }
+    return players;
+  }
+
+  const KEY_EVERY = 256; // entries between the keyframes open() keeps
+
+  // A binary recording, read without turning it all into objects (an hour
+  // is ~100,000 entries). One pass notes each entry's time and keeps the
+  // decoder's state every KEY_EVERY entries, so entry(i) decodes at most that
+  // many. Reading entries in order is cheapest.
+  //   rec.meta {format, started, source, frames}, rec.count, rec.times
+  //   (seconds, per entry), rec.events, rec.entry(i) -> {t, players}
+  function open(bytes) {
     const version = isRecording(bytes);
     if (!version) throw new Error("not a tetris-vision recording (or a newer version)");
+    const r = new Reader(bytes);
     r.i = 4;
-    const doc = { format: FORMAT, started: r.str(), source: r.str(), frames: r.uint(), entries: [], events: [] };
-    let t = 0;
-    const prev = [];
-    for (let n = r.uint(), k = 0; k < n; k++) {
+    const meta = { format: FORMAT, started: r.str(), source: r.str(), frames: r.uint() };
+    const count = r.uint();
+    const times = new Float64Array(count);
+    const keys = [];
+    let t = 0, prev = [];
+    for (let k = 0; k < count; k++) {
+      if (k % KEY_EVERY === 0) keys.push({ off: r.i, t, prev: prev.map(normPlayer) });
       t += r.zz();
-      const players = [];
-      for (let np = r.uint(), i = 0; i < np; i++) {
-        const q = prev[i] || normPlayer({ board: EMPTY });
-        const p = normPlayer(q);
-        const mask = r.byte();
-        if (mask & 1) { const v = r.zz() + (q.score === null ? 0 : q.score + 1); p.score = v === 0 ? null : v - 1; }
-        if (mask & 2) p.lines = r.opt();
-        if (mask & 4) p.level = r.opt();
-        if (mask & 8) { const c = r.byte(); p.next = c ? PIECES[c] : null; }
-        if (mask & 16) p.board = readBoard(r, q.board);
-        if (mask & 32) {
-          const c = r.byte();
-          p.piece = c ? { type: PIECES[c], cells: [0, 1, 2, 3].map(() => { const v = r.byte(); return [Math.floor(v / 10), v % 10]; }) } : null;
-        }
-        if (mask & 64) {
-          const m = r.byte();
-          p.palette = {};
-          STYLES.forEach((s, j) => { if (m & (1 << j)) p.palette[s] = [r.byte(), r.byte(), r.byte()]; });
-        }
-        prev[i] = p;
-        players.push(normPlayer(p));
-      }
-      doc.entries.push({ t: t / 100, players });
+      times[k] = t / 100;
+      readPlayers(r, prev);
     }
+    const events = [];
     t = 0;
     for (let n = r.uint(), k = 0; k < n; k++) {
       t += r.zz();
@@ -263,11 +284,45 @@
         let score_gain;
         if (version === 2) score_gain = r.opt();
         else { const v = r.zz(); score_gain = v === 0 ? null : v > 0 ? v - 1 : v; }
-        doc.events.push({ t: t / 100, type: "clear", lines, total_lines, level, score_gain, player });
-      } else if (type === 1) doc.events.push({ t: t / 100, type: "new_game", player });
+        events.push({ t: t / 100, type: "clear", lines, total_lines, level, score_gain, player });
+      } else if (type === 1) events.push({ t: t / 100, type: "new_game", player });
       else throw new Error("unknown event type " + type);
     }
-    return doc;
+    // The decoder's place: the next entry it would read is `next`.
+    let cur = null;
+    function entry(i) {
+      if (i < 0 || i >= count) throw new Error("no entry " + i);
+      if (cur && cur.next === i + 1 && cur.last) return cur.last;
+      if (!cur || cur.next > i || Math.floor(i / KEY_EVERY) > Math.floor(cur.next / KEY_EVERY)) {
+        const key = keys[Math.floor(i / KEY_EVERY)];
+        const rr = new Reader(bytes);
+        rr.i = key.off;
+        cur = { r: rr, next: Math.floor(i / KEY_EVERY) * KEY_EVERY, t: key.t, prev: key.prev.map(normPlayer), last: null };
+      }
+      while (cur.next <= i) {
+        cur.t += cur.r.zz();
+        const players = readPlayers(cur.r, cur.prev);
+        cur.last = { t: cur.t / 100, players: players.map(normPlayer) };
+        cur.next++;
+      }
+      return cur.last;
+    }
+    return { meta, count, times, events, entry, bytes };
+  }
+
+  function decode(bytes) {
+    const rec = open(bytes);
+    const entries = [];
+    for (let i = 0; i < rec.count; i++) entries.push(rec.entry(i));
+    return { ...rec.meta, entries, events: rec.events };
+  }
+
+  // The JSON document in pieces (for a Blob), without one huge string.
+  function* jsonParts(rec) {
+    const { format, started, source, frames } = rec.meta;
+    yield JSON.stringify({ format, started, source, frames }).slice(0, -1) + ',"entries":[';
+    for (let i = 0; i < rec.count; i++) yield (i ? "," : "") + JSON.stringify(rec.entry(i));
+    yield '],"events":' + JSON.stringify(rec.events) + "}";
   }
 
   // The JSON document in the shape decode gives: what a round trip keeps.
@@ -289,5 +344,10 @@
     return normalise(doc);
   }
 
-  return { encode, decode, read, normalise, stream, FORMAT };
+  // Either form, opened for reading on demand (a JSON document is converted).
+  function openAny(bytes) {
+    return open(isRecording(bytes) ? bytes : encode(read(bytes)));
+  }
+
+  return { encode, decode, read, open, openAny, jsonParts, normalise, stream, FORMAT };
 });

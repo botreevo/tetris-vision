@@ -60,4 +60,27 @@ else {
   const v2 = Uint8Array.from([0x54, 0x56, 0x52, 0x02, 0, 0, 0, 0, 1, 0, 0, 1, 4, 9, 13, 15705 % 128 + 128, 15705 >> 7]);
   assert.deepStrictEqual(R.read(v2).events, [{ t: 0, type: "clear", lines: 4, total_lines: 8, level: 12, score_gain: 15704, player: 1 }]);
 }
+if (!files.length) {
+  // open(): any entry, in any order, as decode has it.
+  const doc = randomDoc(1000, 2), bin = R.encode(doc), all = R.decode(bin).entries, rec = R.open(bin);
+  for (let k = 0; k < 400; k++) { const i = Math.floor(rnd() * all.length); assert.deepStrictEqual(rec.entry(i), all[i], "entry " + i); }
+  for (let i = all.length - 1; i >= 0; i -= 7) assert.deepStrictEqual(rec.entry(i), all[i]);
+  assert.deepStrictEqual(JSON.parse([...R.jsonParts(rec)].join("")), R.decode(bin), "jsonParts");
+  // An hour of one player at 31 frames/s: the piece falls a row every 3
+  // frames, locks every 1.5 s, and the board changes then.
+  const st = R.stream();
+  let board = Array(20).fill(".........."), t0 = Date.now();
+  const n = 31 * 3600;
+  for (let f = 0; f < n; f++) {
+    const lock = f % 46 === 45, y = Math.floor((f % 46) / 3) % 18, x = (f * 7) % 7;
+    if (lock) { const cells = [...board.join("")]; for (let k = 0; k < 4; k++) cells[(19 - (f / 46) % 6 | 0) * 10 + (x + k) % 10] = "123"[f % 3]; board = Array.from({ length: 20 }, (_, r) => cells.slice(r * 10, r * 10 + 10).join("")); }
+    st.add({ t: f / 31, players: [{ score: Math.floor(f / 46) * 40, lines: Math.floor(f / 460), level: 4, next: "IOTSZJL"[Math.floor(f / 46) % 7], board, piece: lock ? null : { type: "T", cells: [[y, x], [y, x + 1], [y, x + 2], [y + 1, x + 1]] }, palette: { 1: [230, 230, 240], 2: [200, 80, 210] } }] });
+  }
+  const bytes = st.finish({ started: "x", source: "camera", frames: n }, []);
+  const enc = Date.now() - t0; t0 = Date.now();
+  const hr = R.open(bytes);
+  const opened = Date.now() - t0; t0 = Date.now();
+  for (let k = 0; k < 1000; k++) hr.entry(Math.floor(rnd() * n));
+  console.log(`an hour (${n} frames): ${(bytes.length / 1024).toFixed(0)} KB; encode ${enc} ms, open ${opened} ms, 1000 random entries ${Date.now() - t0} ms`);
+}
 console.log("ok");
