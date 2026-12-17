@@ -70,6 +70,7 @@ const STYLE_OF = { T: "1", O: "1", I: "1", J: "2", S: "2", L: "3", Z: "3" };
 const VOTE_DECAY = 0.97; // per frame: old sightings of a cell fade
 const LOCK_VOTE = 20; // a piece seen locking settles its cells' style this firmly
 const PALETTE_RATE = 0.1;
+const PALETTE_STEP = 6; // a recorded palette colour changes once it has drifted this far
 
 class Track {
   // A clear's score gain is the first score change that appeared on screen
@@ -157,10 +158,9 @@ class Track {
       this.palette[s] = old ? old.map((x, i) => x + (rgb[i] - x) * PALETTE_RATE) : rgb.slice();
     }
   }
-  // The settled board with each locked cell's style, '#' where unsure.
-  styledBoard() {
-    if (!this.board.value) return null;
-    return this.board.value.split("/").map((row, r) => [...row].map((ch, c) => {
+  // A board ('#' rows) with each locked cell's style, '#' where unsure.
+  styled(rows) {
+    return rows.map((row, r) => [...row].map((ch, c) => {
       if (ch !== "#") return ".";
       const v = this.votes.get(r * 10 + c);
       if (!v) return "#";
@@ -169,6 +169,24 @@ class Track {
       const second = Math.max(...[1, 2, 3].filter((i) => i !== best).map((i) => v[i]));
       return v[best] >= 2 && v[best] > 1.5 * second ? String(best) : "#";
     }).join(""));
+  }
+  styledBoard() { return this.board.value ? this.styled(this.board.value.split("/")) : null; }
+  // The palette as recorded: it only moves once a colour has drifted, so the
+  // recording doesn't change it every frame.
+  recordedPalette() {
+    const now = this.state().palette, old = this.recPalette || {};
+    const moved = Object.keys(now).length !== Object.keys(old).length ||
+      Object.entries(now).some(([s, rgb]) => !old[s] || rgb.some((v, i) => Math.abs(v - old[s][i]) >= PALETTE_STEP));
+    if (moved) this.recPalette = now;
+    return this.recPalette || {};
+  }
+  // What one analysed frame records: the settled numbers and NEXT, and this
+  // frame's board (with the smoothed styles) and falling piece.
+  frameState(p) {
+    return {
+      score: this.score.value, lines: this.lines.value, level: this.level.value, next: this.next.value,
+      board: p.board ? this.styled(p.board) : this.styledBoard(), piece: p.piece || null, palette: this.recordedPalette(),
+    };
   }
   update(t, p) {
     let changed = false, event = null;
@@ -328,8 +346,16 @@ function onResult(r, ms, t) {
     if (u.event && recording) { u.event.player = i + 1; recording.events.push(u.event); } // times made relative at download
   });
   if (recording) {
+    // Every analysed frame with a board in it is recorded.
     recording.frames++;
-    if (changed && tracks.length) recording.entries.push({ t, players: tracks.map((tr) => tr.state()) });
+    if (r.players.length) {
+      try {
+        recording.stream.add({ t: Math.round((t - recording.t0) * 100) / 100, players: r.players.map((p, i) => tracks[i].frameState(p)) });
+      } catch (e) {
+        console.error("recording frame failed:", e);
+        if (DEBUG) DebugLog.note("recording error", { message: e.message });
+      }
+    }
     updateRec();
   }
   renderPlayers(r);
@@ -470,7 +496,7 @@ $("file").onchange = async (e) => {
 // ---------- recording ----------
 async function startRecording() {
   if (DEBUG) DebugLog.note("record start");
-  recording = { t0: source === "video" ? 0 : performance.now() / 1000, started: new Date().toISOString(), source, entries: [], events: [], frames: 0 };
+  recording = { t0: source === "video" ? 0 : performance.now() / 1000, started: new Date().toISOString(), source, stream: TVRecording.stream(), events: [], frames: 0 };
   tracks = [];
   $("record").textContent = "Stop recording";
   $("record").classList.add("on");
@@ -486,7 +512,7 @@ function stopRecording() {
   recording = null;
   $("record").textContent = "Record";
   $("record").classList.remove("on");
-  $("download").disabled = $("replay-last").disabled = !lastRecording.entries.length;
+  $("download").disabled = $("replay-last").disabled = !lastRecording.stream.count;
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   updateRec();
 }
@@ -495,47 +521,38 @@ function updateRec() {
   const el = $("rec");
   if (recording) {
     el.className = "on";
-    el.textContent = `● recording: ${recording.entries.length} states, ${recording.events.filter((e) => e.type === "clear").length} clears`;
+    el.textContent = `● recording: ${recording.stream.count} frames (${Math.ceil(recording.stream.bytes / 1024)} KB), ${recording.events.filter((e) => e.type === "clear").length} clears`;
   } else if (lastRecording) {
     el.className = "";
-    el.textContent = `Recorded ${lastRecording.entries.length} states over ${lastRecording.frames} frames.`;
+    el.textContent = `Recorded ${lastRecording.stream.count} frames.`;
   }
 }
 
 $("record").onclick = () => (recording ? stopRecording() : startRecording());
 
-// The recording as a document (see recording.js), times from its start.
-function recordingDoc(rec) {
-  const { t0, ...rest } = rec;
-  const r2 = (t) => Math.round((t - t0) * 100) / 100;
-  return {
-    format: TVRecording.FORMAT,
-    started: rest.started, source: rest.source, frames: rest.frames,
-    entries: rest.entries.map((e) => ({ ...e, t: r2(e.t) })),
-    events: rest.events.map((e) => ({ ...e, t: r2(e.t) })),
-  };
+// The recording in binary form (see recording.js), times from its start.
+function recordingBytes(rec) {
+  const r2 = (t) => Math.round((t - rec.t0) * 100) / 100;
+  return rec.stream.finish({ started: rec.started, source: rec.source, frames: rec.frames }, rec.events.map((e) => ({ ...e, t: r2(e.t) })));
 }
 
-// Downloads the compact binary form; Replay converts it to JSON. If the
-// binary form can't hold something (a bug), the JSON is downloaded instead,
-// so a recording is never lost to it.
+// Downloads the compact binary form; Replay converts it to JSON.
 $("download").onclick = () => {
   if (!lastRecording) return;
-  const doc = recordingDoc(lastRecording);
-  let bytes, ext = "tvr";
-  try { bytes = TVRecording.encode(doc); } catch (e) {
-    console.error("binary recording failed, saving JSON:", e);
-    $("status").textContent = `Saved as JSON (the binary form failed: ${e.message}).`;
-    bytes = JSON.stringify(doc); ext = "json";
+  let bytes;
+  try { bytes = recordingBytes(lastRecording); } catch (e) {
+    console.error("saving the recording failed:", e);
+    $("status").textContent = `Couldn't save the recording: ${e.message}`;
+    return;
   }
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([bytes], { type: ext === "tvr" ? "application/octet-stream" : "application/json" }));
-  a.download = `tetris-${lastRecording.started.replace(/[:.]/g, "-")}.${ext}`;
+  a.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  a.download = `tetris-${lastRecording.started.replace(/[:.]/g, "-")}.tvr`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
-$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.normalise(recordingDoc(lastRecording))); };
+$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.decode(recordingBytes(lastRecording))); };
 
 $("open-rec").onchange = async (e) => {
   const f = e.target.files[0];
@@ -549,7 +566,7 @@ $("open-rec").onchange = async (e) => {
   }
 };
 
-window.addEventListener("beforeunload", (e) => { if (recording && recording.entries.length) { e.preventDefault(); e.returnValue = ""; } });
+window.addEventListener("beforeunload", (e) => { if (recording && recording.stream.count) { e.preventDefault(); e.returnValue = ""; } });
 
 // ---------- ?debug: where the time goes, averaged over each second ----------
 // (and a log of the whole session to download: see debug.js)

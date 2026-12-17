@@ -4,6 +4,8 @@
  *   TVRecording.encode(doc) -> Uint8Array    JSON document -> binary
  *   TVRecording.decode(bytes) -> doc         binary -> the same JSON document
  *   TVRecording.read(bytes) -> doc           either form, by its first bytes
+ *   TVRecording.stream()                     build the binary form an entry
+ *                                            at a time (see stream)
  *
  * The JSON document ("format": "tetris-vision/2"):
  *   {format, started, source, frames,
@@ -133,15 +135,14 @@
     };
   }
 
-  function encode(doc) {
+  // Builds the binary form an entry at a time, so a long recording needn't
+  // be kept as objects: stream.add(entry) per entry (in time order), then
+  // stream.finish({started, source, frames}, events) gives the bytes.
+  function stream() {
     const w = new Writer();
-    MAGIC.forEach((b) => w.byte(b));
-    w.str(doc.started); w.str(doc.source); w.uint(doc.frames || 0);
-    const entries = doc.entries || [];
-    w.uint(entries.length);
-    let lastT = 0;
+    let lastT = 0, count = 0;
     const prev = [];
-    for (const e of entries) {
+    function add(e) {
       w.zz(cs(e.t) - lastT); lastT = cs(e.t);
       w.uint(e.players.length);
       e.players.forEach((p0, i) => {
@@ -160,10 +161,7 @@
         if (mask & 2) w.opt(p.lines);
         if (mask & 4) w.opt(p.level);
         if (mask & 8) { const k = p.next === null ? 0 : PIECES.indexOf(p.next); if (k <= 0 && p.next !== null) throw new Error("bad piece " + p.next); w.byte(k); }
-        if (mask & 16) {
-          // A null board (no board read yet) is stored as empty.
-          writeBoard(w, q.board, p.board);
-        }
+        if (mask & 16) writeBoard(w, q.board, p.board); // a null board is stored as empty
         if (mask & 32) {
           if (!p.piece) w.byte(0);
           else {
@@ -182,21 +180,38 @@
         if (p.board === null) p.board = EMPTY.slice();
         prev[i] = p;
       });
+      count++;
     }
-    const events = doc.events || [];
-    w.uint(events.length);
-    lastT = 0;
-    for (const ev of events) {
-      w.zz(cs(ev.t) - lastT); lastT = cs(ev.t);
-      if (ev.type === "clear") {
-        w.uint(0); w.uint(ev.player || 0);
-        w.uint(ev.lines); w.opt(ev.total_lines); w.opt(ev.level);
-        w.zz(ev.score_gain === null || ev.score_gain === undefined ? 0 : ev.score_gain >= 0 ? ev.score_gain + 1 : ev.score_gain);
-      } else if (ev.type === "new_game") {
-        w.uint(1); w.uint(ev.player || 0);
-      } else throw new Error("unknown event " + ev.type);
+    function finish(meta, events) {
+      const h = new Writer();
+      MAGIC.forEach((b) => h.byte(b));
+      h.str(meta.started); h.str(meta.source); h.uint(meta.frames || 0);
+      h.uint(count);
+      const ev = new Writer();
+      ev.uint((events || []).length);
+      let lt = 0;
+      for (const x of events || []) {
+        ev.zz(cs(x.t) - lt); lt = cs(x.t);
+        if (x.type === "clear") {
+          ev.uint(0); ev.uint(x.player || 0);
+          ev.uint(x.lines); ev.opt(x.total_lines); ev.opt(x.level);
+          ev.zz(x.score_gain === null || x.score_gain === undefined ? 0 : x.score_gain >= 0 ? x.score_gain + 1 : x.score_gain);
+        } else if (x.type === "new_game") {
+          ev.uint(1); ev.uint(x.player || 0);
+        } else throw new Error("unknown event " + x.type);
+      }
+      const a = h.bytes(), b = w.bytes(), c = ev.bytes();
+      const out = new Uint8Array(a.length + b.length + c.length);
+      out.set(a); out.set(b, a.length); out.set(c, a.length + b.length);
+      return out;
     }
-    return w.bytes();
+    return { add, finish, get count() { return count; }, get bytes() { return w.n; } };
+  }
+
+  function encode(doc) {
+    const st = stream();
+    (doc.entries || []).forEach(st.add);
+    return st.finish(doc, doc.events);
   }
 
   // The binary version (2 or 3) if these bytes are a binary recording, else 0.
@@ -274,5 +289,5 @@
     return normalise(doc);
   }
 
-  return { encode, decode, read, normalise, FORMAT };
+  return { encode, decode, read, normalise, stream, FORMAT };
 });
