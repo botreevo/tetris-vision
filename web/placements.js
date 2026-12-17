@@ -93,7 +93,9 @@
   // frames since it stopped matching are gone through again to start the
   // next one. (A shorter wait for big changes broke chains at tetrises.)
   class Follow {
-    constructor() { this.sequences = []; this.reset(); }
+    // onPlace(placement), if set, is called as each placement is found (after a
+    // restart, possibly for frames already pushed).
+    constructor(onPlace = null) { this.sequences = []; this.onPlace = onPlace; this.reset(); }
     reset() {
       this.seq = null; // the sequence being built
       this.board = null; // its current board (as explained, not as seen)
@@ -138,6 +140,7 @@
             if (fit.d) pl.mismatch = fit.d;
             if (fits.length > 1 && fits[1].d === fit.d && fits[1].miss === fit.miss) pl.ambiguous = true;
             this.seq.placements.push(pl);
+            if (this.onPlace) this.onPlace(pl);
             this.board = fit.after;
             this.hint = null;
             this.found();

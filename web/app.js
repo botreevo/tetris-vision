@@ -11,7 +11,9 @@ const RETRY_EVERY = 1.0; // seconds between full digit searches when unsure
 // otherwise read the pixels here.
 const BITMAPS = typeof createImageBitmap === "function" && typeof OffscreenCanvas === "function";
 const HOLD = 3; // a value must be read this many frames running to count
-const GAIN_WINDOW = 2, EARLY = 0.5; // seconds; see Track
+const GAIN_WINDOW = 1.5; // seconds; see Track
+const LINES_TRUST = 3; // seconds the LINES digits must disagree with the placements to be believed
+const CLEAR_BASE = [0, 40, 100, 300, 1200]; // points per clear, times (level + 1)
 
 const worker = new Worker("worker.js");
 // A second worker finds HUDs in a whole frame now and then (a new player,
@@ -85,29 +87,36 @@ const PALETTE_RATE = 0.1;
 const PALETTE_STEP = 6; // a recorded palette colour changes once it has drifted this far
 
 class Track {
-  // A clear's score gain is the first score change that appeared on screen
-  // within EARLY seconds before the lines changed (or any time after, up to
-  // GAIN_WINDOW), minus the score before it. Times are when values first
+  // Clears come from the pieces placed (placements.js): a piece that fills
+  // rows is a clear of that many lines. The line count is the LINES digits'
+  // first reading plus the lines cleared since; digits ahead of it for
+  // LINES_TRUST seconds win (a clear the placements missed, recorded as one
+  // if it is 1-4 lines), and digits going
+  // to 0 with the board empty start a new game. A clear's score gain is the score change seen
+  // within GAIN_WINDOW seconds of it that fits the clear: the points for it
+  // at this level plus up to 100 for soft drops. Times are when values first
   // appeared, not when they settled.
   constructor() {
     this.score = new Stable(); this.lines = new Stable(); this.level = new Stable();
     this.next = new Stable(); this.board = new Stable();
-    this.piece = null; this.lastLines = null; this.scoreHist = []; this.pending = null;
+    this.piece = null; this.scoreHist = []; this.pending = [];
+    this.total = null; this.linesOff = null; this.placed = [];
     this.votes = new Map(); // r * 10 + c -> [_, v1, v2, v3] for locked cells
     this.lastPiece = null; this.lastBoard = null; this.clearSnap = null;
     this.shown = new Map(); // r * 10 + c -> the style last shown for a locked cell
     // The locked board as recorded: it changes only by a piece landing (and
     // the lines it clears), unless vision clearly shows another board for a
     // while (see placements.js), so unsure or noisy reads don't change it.
-    this.locked = null; this.follow = new TVPlacements.Follow();
+    this.locked = null; this.follow = new TVPlacements.Follow((pl) => this.placed.push(pl));
     this.palette = {}; this.paletteLevel = null;
   }
   fill(ev) {
-    const h = this.scoreHist;
-    const i = h.findIndex(([t]) => t >= ev.t - EARLY && t <= ev.t + GAIN_WINDOW);
-    if (i <= 0) return false;
-    ev.score_gain = h[i][1] - h[i - 1][1];
-    return true;
+    const h = this.scoreHist, base = CLEAR_BASE[ev.lines] * ((ev.level ?? 0) + 1);
+    for (let i = 1; i < h.length; i++) {
+      const gain = h[i][1] - h[i - 1][1];
+      if (Math.abs(h[i][0] - ev.t) <= GAIN_WINDOW && gain >= base && gain <= base + 100) { ev.score_gain = gain; return true; }
+    }
+    return false;
   }
   // Line clears: while full rows are on screen, keep a copy of the votes;
   // once a frame shows the board with those rows gone and the rest dropped,
@@ -211,41 +220,63 @@ class Track {
   // falling piece.
   frameState(p) {
     return {
-      score: this.score.value, lines: this.lines.value, level: this.level.value, next: this.next.value,
+      score: this.score.value, lines: this.total ?? this.lines.value, level: this.level.value, next: this.next.value,
       board: this.styledBoard(), piece: p.piece || null, palette: this.recordedPalette(),
     };
   }
   update(t, p) {
-    let changed = false, event = null;
+    let changed = false;
+    const events = [];
     if (this.score.update(p.score_ok ? p.score : null, t, scoreOk(this.level.value))) {
       changed = true;
       this.scoreHist.push([this.score.from, this.score.value]);
       if (this.scoreHist.length > 64) this.scoreHist.shift();
-      if (this.pending && this.fill(this.pending)) this.pending = null;
     }
-    if (this.pending && t - this.pending.t > GAIN_WINDOW) this.pending = null;
     changed = this.level.update(p.level_ok ? p.level : null, t, levelOk(this.lines.value)) || changed;
     changed = this.next.update(p.next, t) || changed;
     if (p.board) changed = this.board.update(p.board.join("/"), t) || changed;
-    this.colours(t, p);
+    this.colours(t, p); // feeds the placements
     this.piece = p.piece || null;
-    if (this.lines.update(p.lines_ok ? p.lines : null, t, linesOk)) {
+    for (const pl of this.placed.splice(0)) {
+      if (!pl.lines) continue;
+      if (this.total !== null) this.total += pl.lines;
+      const ev = { t: pl.t, type: "clear", lines: pl.lines, total_lines: this.total, level: this.level.value, score_gain: null };
+      events.push(ev);
+      this.pending.push(ev);
       changed = true;
-      const now = this.lines.value, was = this.lastLines, at = this.lines.from;
-      if (was !== null && now < was) event = { t: at, type: "new_game" };
-      else if (was !== null && now > was) {
-        event = { t: at, type: "clear", lines: now - was, total_lines: now, level: this.level.value, score_gain: null };
-        if (!this.fill(event)) this.pending = event;
-      }
-      this.lastLines = now;
     }
-    return { changed, event };
+    // LINES digits: a reading that matches the count, or 0 with the board
+    // vision sees holding two pieces at most, a new game, is taken at once;
+    // any other must hold DOUBT seconds. (The recorded board keeps showing
+    // the last game for a while, so it can't tell.)
+    const was = this.lines.value;
+    const fresh = p.board && p.board.join("").replace(/\./g, "").length <= 8;
+    if (this.lines.update(p.lines_ok ? p.lines : null, t, (old, v) => v === this.total || (v === 0 && fresh) || (this.total === null && linesOk(old, v)))) {
+      changed = true;
+      const now = this.lines.value;
+      if (now === 0 && was && fresh) { events.push({ t: this.lines.from, type: "new_game" }); this.total = 0; }
+      else if (this.total === null) this.total = now;
+    }
+    // Digits ahead of the count for a while: a clear the placements missed.
+    // (Behind it is a misread, short of a new game.)
+    if (this.lines.value !== null && this.total !== null && this.lines.value > this.total) {
+      if (this.linesOff === null) this.linesOff = t;
+      else if (t - this.linesOff >= LINES_TRUST) {
+        const ev = { t: this.lines.from, type: "clear", lines: this.lines.value - this.total, total_lines: this.lines.value, level: this.level.value, score_gain: null };
+        if (ev.lines <= 4) { events.push(ev); this.pending.push(ev); }
+        this.total = this.lines.value; this.linesOff = null; changed = true;
+      }
+    } else this.linesOff = null;
+    // Score gains, once the score has settled (it can change before or after
+    // the clear is seen).
+    this.pending = this.pending.filter((ev) => !this.fill(ev) && t - ev.t <= GAIN_WINDOW + 1);
+    return { changed, events };
   }
   state() {
     const palette = {};
     for (const [s, rgb] of Object.entries(this.palette)) palette[s] = rgb.map(Math.round);
     return {
-      score: this.score.value, lines: this.lines.value, level: this.level.value, next: this.next.value,
+      score: this.score.value, lines: this.total ?? this.lines.value, level: this.level.value, next: this.next.value,
       board: this.styledBoard(), piece: this.piece, palette,
     };
   }
@@ -369,8 +400,10 @@ function onResult(r, ms, t) {
   r.players.forEach((p, i) => {
     const u = tracks[i].update(t, p);
     changed = changed || u.changed;
-    if (u.event && DEBUG) DebugLog.event(u.event, i + 1);
-    if (u.event && recording) { u.event.player = i + 1; recording.events.push(u.event); } // times made relative at download
+    for (const ev of u.events) {
+      if (DEBUG) DebugLog.event(ev, i + 1);
+      if (recording) { ev.player = i + 1; recording.events.push(ev); } // times made relative at download
+    }
   });
   if (recording) {
     // Every analysed frame with a board in it is recorded.
