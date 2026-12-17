@@ -64,7 +64,7 @@ const Replay = (() => {
   const CELL = 16, BOARD_W = 10 * CELL, BOARD_H = 20 * CELL, INFO_W = 120, GAP = 24;
   // rec: an opened recording (TVRecording.open), read an entry at a time, so
   // an hour-long one doesn't have to be held as objects.
-  let rec = null, t = 0, playing = false, last = 0, end = 0, name = "recording";
+  let rec = null, t = 0, playing = false, last = 0, end = 0, name = "recording", placed = [];
   const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}.${Math.floor((s % 1) * 10)}`;
   const CLEARS = ["", "single", "double", "triple", "tetris"];
 
@@ -95,6 +95,21 @@ const Replay = (() => {
       });
       ctx.fillStyle = "#9aa0a6"; ctx.fillText("Next", ix, 16 + 4 * 36);
       if (p && p.next) BoardArt.drawPiece(ctx, ix, 24 + 4 * 36, 12, p.next, p.palette);
+      // The last piece placed so far (placements.js): outlined for a second,
+      // and counted within its sequence.
+      const pp = placed[k];
+      if (pp) {
+        let seqNo = 0, pl = null, num = 0;
+        pp.sequences.forEach((sq, si) => sq.placements.forEach((q, qi) => { if (q.t <= t) { seqNo = si + 1; pl = q; num = qi + 1; } }));
+        if (pl) {
+          ctx.fillStyle = "#9aa0a6"; ctx.fillText(`Piece ${num}${pp.sequences.length > 1 ? ` (seq ${seqNo})` : ""}`, ix, 284);
+          ctx.fillStyle = "#e8e8e8"; ctx.font = "bold 16px system-ui, sans-serif"; ctx.fillText(pl.type + (pl.lines ? ` ×${pl.lines}` : ""), ix, 302); ctx.font = "12px system-ui, sans-serif";
+          if (!pl.lines && t - pl.t < 1) {
+            ctx.strokeStyle = "#ffd54a"; ctx.lineWidth = 2;
+            for (const [r, c] of pl.cells) ctx.strokeRect(x + c * CELL + 1, r * CELL + 1, CELL - 2, CELL - 2);
+          }
+        }
+      }
       // The last clear this player made, up to now.
       const ev = rec.events.filter((e) => e.player === k + 1 && e.t <= t).pop();
       if (ev) {
@@ -139,7 +154,16 @@ const Replay = (() => {
       if (size > 1 << 20) { out.push(buf.join("")); buf = []; size = 0; }
     }
     out.push(buf.join(""));
+    // The pieces placed, per player (see placements.js), before the closing brace.
+    out[out.length - 1] = out[out.length - 1].replace(/}$/, ',"placements":' + JSON.stringify(placed) + "}");
     return out;
+  }
+
+  // Each player's placements: the board, the piece placed on it, the board after.
+  function placementsOf(r) {
+    let players = 0;
+    for (let i = 0; i < Math.min(r.count, 300); i++) players = Math.max(players, r.entry(i).players.length);
+    return Array.from({ length: players }, (_, i) => TVPlacements.extract(r, i));
   }
 
   function open(r, fileName) {
@@ -150,7 +174,10 @@ const Replay = (() => {
     t = rec.count ? rec.times[0] : 0;
     $("replay").hidden = false;
     const mins = end / 60;
-    $("rp-info").textContent = `${rec.count} frames (${mins >= 1 ? `${mins.toFixed(1)} min` : `${Math.round(end)} s`}, ${Math.ceil(rec.bytes.length / 1024)} KB), ${rec.events.filter((e) => e.type === "clear").length} clears` + (started ? `, recorded ${new Date(started).toLocaleString()}` : "");
+    placed = placementsOf(rec);
+    const pieces = placed.map((p) => `${p.placements} pieces placed in ${p.sequences.length} sequence${p.sequences.length === 1 ? "" : "s"}`).join(" and ");
+    $("rp-info").textContent = `${rec.count} frames (${mins >= 1 ? `${mins.toFixed(1)} min` : `${Math.round(end)} s`}, ${Math.ceil(rec.bytes.length / 1024)} KB), ${rec.events.filter((e) => e.type === "clear").length} clears` +
+      (pieces ? `; ${pieces}` : "") + (started ? `; recorded ${new Date(started).toLocaleString()}` : "");
     setPlaying(false);
     render();
     $("replay").scrollIntoView({ block: "nearest" });
@@ -163,6 +190,7 @@ const Replay = (() => {
   $("rp-close").onclick = close;
   $("rp-json").onclick = () => save(jsonBlobParts(), "json", "application/json");
   $("rp-tvr").onclick = () => save([rec.bytes], "tvr", "application/octet-stream");
+  $("rp-pieces").onclick = () => save([JSON.stringify({ format: "tetris-vision-placements/1", started: rec.meta.started, players: placed }, null, 1)], "placements.json", "application/json");
 
   return { open, close, render, get rec() { return rec; }, seek(s) { t = s; render(); } };
 })();

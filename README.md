@@ -47,6 +47,26 @@ There is an entry for every analysed frame with a board in it, about 30 a second
 
 Open the app with `?debug` (https://botreevo.github.io/tetris-vision/?debug) for a live timing panel and a **Download debug log** button. The log covers the whole page session: device and camera settings, every analysed frame's timings, tracking mode and reads (with confidences), camera vs analysed frames per second, clears and new games, errors, and JPEG snapshots of the analysed region with that frame's reads. Snapshots are taken every 30 s, at events, and when something looks wrong, at most one per 5 s and 200 in all. It is saved to the browser every 10 s, so if the tab is reloaded or killed, the next `?debug` visit offers the previous log. `node web/test/debug_report.cjs LOG [OUTDIR]` summarises one and extracts its snapshots. The snapshots are pictures of your screen, so look before sharing a log publicly.
 
+### Placements
+
+What matters for analysing a game is where each piece went. `web/placements.js` (`TVPlacements.extract(rec, player)`) turns a recording into chains of *board + piece placed → next board*:
+
+```json
+{"player": 0, "placements": 73, "sequences": [
+  {"start": 3.14, "end": 127.71, "lines": 28,
+   "board": ["..........", "...", "11111331.."],
+   "placements": [{"t": 5.5, "type": "S", "cells": [[17,5],[18,4],[18,5],[19,4]], "lines": 0}, "..."]}]}
+```
+
+- It follows the locked board, each cell debounced over 3 frames, and looks at a change once the board has held still for 0.2 s.
+- Each change must be one tetromino resting on the floor or the stack, followed by any rows it filled being cleared. Of the placements that fit, the one that matches what was seen best wins, within 2 cells. The piece last seen falling breaks ties. `mismatch` counts cells that differed, and `ambiguous` marks a tie.
+- When nothing fits for 2.5 s (a new game, the camera knocked, a missed piece), the sequence ends. A new one starts from the first board after that point that holds still for 0.5 s.
+- `TVPlacements.boards(seq)` replays a sequence to give the board before each placement.
+
+The replay view works these out whenever a recording is opened, so older recordings get them too. It outlines each piece as it lands, includes them in Save as JSON (`"placements"`, one entry per player), and saves them alone with Save placements.
+
+On two real laptop-camera recordings, every change was explained in one unbroken sequence: 73 pieces with 28 lines, and 29 pieces with 13 lines, matching the game's LINES counter both times. The falling piece agreed with the placed type for 70 of 73 and 27 of 29. `node web/test/placements.cjs` checks a simulated noisy game with a break in it.
+
 ## Use (Python)
 
 ```

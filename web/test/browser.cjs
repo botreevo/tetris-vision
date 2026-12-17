@@ -44,6 +44,14 @@ const TVR = require("../recording.js");
   const jfile = path.join(out, "recording.json");
   await dlj.saveAs(jfile);
   assert.deepStrictEqual(TVR.read(fs.readFileSync(jfile)), rec, "JSON from the replay view differs from the binary");
+  assert.ok(Array.isArray(JSON.parse(fs.readFileSync(jfile, "utf8")).placements), "JSON has placements");
+  // Placements save on their own too.
+  const [dlp] = await Promise.all([page.waitForEvent("download"), page.click("#rp-pieces")]);
+  const pfile = path.join(out, "placements.json");
+  await dlp.saveAs(pfile);
+  const pl = JSON.parse(fs.readFileSync(pfile, "utf8"));
+  assert.strictEqual(pl.format, "tetris-vision-placements/1");
+  console.log("placements:", pl.players.map((p) => `${p.placements} in ${p.sequences.length} sequences`).join(", "), "|", await page.textContent("#rp-info"));
   // Both files open again.
   for (const f of [file, jfile]) {
     await page.click("#rp-close");
