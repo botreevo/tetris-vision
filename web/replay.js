@@ -97,7 +97,7 @@ const Replay = (() => {
       const ev = doc.events.filter((e) => e.player === k + 1 && e.t <= t).pop();
       if (ev) {
         ctx.fillStyle = "#9aa0a6"; ctx.fillText(ev.type === "clear" ? `${CLEARS[ev.lines] || ev.lines + " lines"}` : "new game", ix, 16 + 6 * 36);
-        if (ev.type === "clear" && ev.score_gain !== null) { ctx.fillStyle = "#e8e8e8"; ctx.fillText(`+${ev.score_gain}`, ix, 32 + 6 * 36); }
+        if (ev.type === "clear" && ev.score_gain !== null) { ctx.fillStyle = "#e8e8e8"; ctx.fillText(`${ev.score_gain >= 0 ? "+" : ""}${ev.score_gain}`, ix, 32 + 6 * 36); }
         ctx.fillStyle = "#9aa0a6"; ctx.fillText(`at ${fmtTime(ev.t)}`, ix, 48 + 6 * 36);
       }
     });
@@ -146,7 +146,9 @@ const Replay = (() => {
   $("rp-seek").oninput = (e) => { t = (e.target.value / 1000) * end; render(); };
   $("rp-close").onclick = close;
   $("rp-json").onclick = () => save(JSON.stringify(doc), "json", "application/json");
-  $("rp-tvr").onclick = () => save(TVRecording.encode(doc), "tvr", "application/octet-stream");
+  $("rp-tvr").onclick = () => {
+    try { save(TVRecording.encode(doc), "tvr", "application/octet-stream"); } catch (e) { $("rp-info").textContent = `Couldn't save as binary: ${e.message}`; }
+  };
 
   return { open, close, render, get doc() { return doc; }, seek(s) { t = s; render(); } };
 })();

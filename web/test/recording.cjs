@@ -30,7 +30,7 @@ function randomDoc(nEntries, players) {
       if (rnd() < 0.3) p.palette = { 1: [230, 225, 240], 2: [Math.floor(rnd() * 256), 40, 220], ...(rnd() < 0.5 ? { 3: [100, 250, 250] } : {}) };
     }
     doc.entries.push({ t, players: state.map((p) => JSON.parse(JSON.stringify(p))) });
-    if (rnd() < 0.2) doc.events.push({ t: t - 0.4, type: "clear", lines: 1 + Math.floor(rnd() * 4), total_lines: 8, level: 12, score_gain: rnd() < 0.2 ? null : 15704, player: 1 });
+    if (rnd() < 0.2) doc.events.push({ t: t - 0.4, type: "clear", lines: 1 + Math.floor(rnd() * 4), total_lines: 8, level: 12, score_gain: rnd() < 0.2 ? null : pick([15704, 0, -2000, -1, 1]), player: 1 });
     if (rnd() < 0.02) doc.events.push({ t, type: "new_game", player: 2 });
   }
   return doc;
@@ -56,5 +56,8 @@ else {
   const d = R.read(Buffer.from(JSON.stringify(v1)));
   assert.strictEqual(d.entries[0].players[0].board[0], "#.........");
   check(v1, "version 1");
+  // Version 2 binaries (score_gain stored as opt) still read.
+  const v2 = Uint8Array.from([0x54, 0x56, 0x52, 0x02, 0, 0, 0, 0, 1, 0, 0, 1, 4, 9, 13, 15705 % 128 + 128, 15705 >> 7]);
+  assert.deepStrictEqual(R.read(v2).events, [{ t: 0, type: "clear", lines: 4, total_lines: 8, level: 12, score_gain: 15704, player: 1 }]);
 }
 console.log("ok");

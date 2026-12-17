@@ -17,7 +17,8 @@
  *
  * Binary layout. All numbers are unsigned LEB128 varints unless noted; "opt"
  * is a varint of value + 1, 0 for null; "zz" is a zigzag varint.
- *   "TVR" 0x02                    magic and version
+ *   "TVR" 0x03                    magic and version (0x02 also reads: the same,
+ *                                 but score_gain was opt, so never negative)
  *   started, source               strings: varint byte length + UTF-8
  *   frames
  *   entries: count, then each:
@@ -36,7 +37,9 @@
  *       palette  1 byte mask (1 style 1, 2 style 2, 4 style 3), 3 bytes RGB each
  *   events: count, then each:
  *     zz dt (hundredths since the last event), type (0 clear, 1 new_game),
- *     player; a clear adds lines, opt total_lines, opt level, opt score_gain.
+ *     player; a clear adds lines, opt total_lines, opt level, and score_gain:
+ *     zz (value + 1), 0 for null. It can be negative: a misread score that
+ *     settled and was then corrected.
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) module.exports = factory();
@@ -44,7 +47,7 @@
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
 
-  const MAGIC = [0x54, 0x56, 0x52, 0x02]; // "TVR" 2
+  const MAGIC = [0x54, 0x56, 0x52, 0x03]; // "TVR" 3; version 2 also reads
   const FORMAT = "tetris-vision/2";
   const PIECES = " IOTSZJL";
   const CELLS = ".123#";
@@ -187,7 +190,8 @@
       w.zz(cs(ev.t) - lastT); lastT = cs(ev.t);
       if (ev.type === "clear") {
         w.uint(0); w.uint(ev.player || 0);
-        w.uint(ev.lines); w.opt(ev.total_lines); w.opt(ev.level); w.opt(ev.score_gain);
+        w.uint(ev.lines); w.opt(ev.total_lines); w.opt(ev.level);
+        w.zz(ev.score_gain === null || ev.score_gain === undefined ? 0 : ev.score_gain >= 0 ? ev.score_gain + 1 : ev.score_gain);
       } else if (ev.type === "new_game") {
         w.uint(1); w.uint(ev.player || 0);
       } else throw new Error("unknown event " + ev.type);
@@ -195,9 +199,17 @@
     return w.bytes();
   }
 
+  // The binary version (2 or 3) if these bytes are a binary recording, else 0.
+  function isRecording(bytes) {
+    if (bytes.length < 4 || bytes[0] !== MAGIC[0] || bytes[1] !== MAGIC[1] || bytes[2] !== MAGIC[2]) return 0;
+    return bytes[3] === 2 || bytes[3] === 3 ? bytes[3] : 0;
+  }
+
   function decode(bytes) {
     const r = new Reader(bytes);
-    for (const b of MAGIC) if (r.byte() !== b) throw new Error("not a tetris-vision recording (or a newer version)");
+    const version = isRecording(bytes);
+    if (!version) throw new Error("not a tetris-vision recording (or a newer version)");
+    r.i = 4;
     const doc = { format: FORMAT, started: r.str(), source: r.str(), frames: r.uint(), entries: [], events: [] };
     let t = 0;
     const prev = [];
@@ -232,7 +244,10 @@
       t += r.zz();
       const type = r.uint(), player = r.uint();
       if (type === 0) {
-        const lines = r.uint(), total_lines = r.opt(), level = r.opt(), score_gain = r.opt();
+        const lines = r.uint(), total_lines = r.opt(), level = r.opt();
+        let score_gain;
+        if (version === 2) score_gain = r.opt();
+        else { const v = r.zz(); score_gain = v === 0 ? null : v > 0 ? v - 1 : v; }
         doc.events.push({ t: t / 100, type: "clear", lines, total_lines, level, score_gain, player });
       } else if (type === 1) doc.events.push({ t: t / 100, type: "new_game", player });
       else throw new Error("unknown event type " + type);
@@ -253,7 +268,7 @@
   }
 
   function read(bytes) {
-    if (bytes.length >= 4 && MAGIC.every((b, i) => bytes[i] === b)) return decode(bytes);
+    if (isRecording(bytes)) return decode(bytes);
     const doc = JSON.parse(new TextDecoder().decode(bytes));
     if (!doc || !Array.isArray(doc.entries) || !/^tetris-vision\/[12]$/.test(doc.format || "")) throw new Error("not a tetris-vision recording");
     return normalise(doc);

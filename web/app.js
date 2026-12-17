@@ -516,18 +516,26 @@ function recordingDoc(rec) {
   };
 }
 
-// Downloads the compact binary form; Replay converts it to JSON.
+// Downloads the compact binary form; Replay converts it to JSON. If the
+// binary form can't hold something (a bug), the JSON is downloaded instead,
+// so a recording is never lost to it.
 $("download").onclick = () => {
   if (!lastRecording) return;
-  const blob = new Blob([TVRecording.encode(recordingDoc(lastRecording))], { type: "application/octet-stream" });
+  const doc = recordingDoc(lastRecording);
+  let bytes, ext = "tvr";
+  try { bytes = TVRecording.encode(doc); } catch (e) {
+    console.error("binary recording failed, saving JSON:", e);
+    $("status").textContent = `Saved as JSON (the binary form failed: ${e.message}).`;
+    bytes = JSON.stringify(doc); ext = "json";
+  }
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `tetris-${lastRecording.started.replace(/[:.]/g, "-")}.tvr`;
+  a.href = URL.createObjectURL(new Blob([bytes], { type: ext === "tvr" ? "application/octet-stream" : "application/json" }));
+  a.download = `tetris-${lastRecording.started.replace(/[:.]/g, "-")}.${ext}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
-$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.read(TVRecording.encode(recordingDoc(lastRecording)))); };
+$("replay-last").onclick = () => { if (lastRecording) Replay.open(TVRecording.normalise(recordingDoc(lastRecording))); };
 
 $("open-rec").onchange = async (e) => {
   const f = e.target.files[0];
